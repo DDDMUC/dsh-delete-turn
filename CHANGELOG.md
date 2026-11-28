@@ -4,6 +4,24 @@
 
 ## 中文
 
+**0.3.1** —— 落点选择器可配置（issue #3）。
+
+- 问题：用户消息的删除按钮只认宿主自己的操作栏（`[class*="_actions"]`）。当另一个插件
+  **接管了** `conversation.chat.node` 的 user 槽位、自己画操作栏时（`dsh-plugin-message-edit`
+  发布 `.mtx-actions`，没有下划线），那个片段匹配不上 —— 于是走绝对值定位的兜底分支，
+  垃圾桶跑到编辑按钮**上方**；进入编辑态后连操作栏都被拆掉，垃圾桶就压在编辑框右上角。
+- 现在落点是**一个可配置的选择器列表**（一行一个，第一个命中的赢），默认
+  `[class*="mtx-actions"]`、`[class*="_actions"]`。别的 shadow 插件作者自己往列表里加即可，
+  不需要改这个文件、也不需要在升级后被覆盖。
+- 落进的哪个选择器会写进 `data-dshdt-anchor`，CSS 按它把 28px 圆形按钮降到该操作栏自己的
+  度量（`.mtx-actions` 是 26×26 / 圆角 7）。
+- 编辑态不再悬浮：行内出现 `.mtx-editor` / `.mtx-editor-actions` / `.mtx-editor-outside` /
+  `textarea` 时，悬浮的那一份直接隐藏；编辑器关掉后观察者会重跑一遍，按钮自己回到位。
+  另有一条 CSS 兜底（`:has(.mtx-editor)`）盖住观察者还没赶上那一帧。
+- 插件设置页新增「按钮落点选择器」文本框（多行）+「恢复默认」。半行的选择器不会写进存储：
+  草稿归草稿，提交以行为单位。
+- 存储里的空行会被丢掉；写错到 DOM 会抛的选择器被跳过，不会让整趟 apply 挂掉。
+
 **0.3.0** —— 观察者不再把自己写的变更当成新消息。
 
 - 修改记录：`applyDom` 会往它自己监听的 `document.body` 子树里写注入宿主，
@@ -121,6 +139,33 @@
 - **修复：兄弟插件隐藏的行，本插件不再替它显示出来**。旧的「恢复可见」分支无条件把 `row.style.display` 清成 `''`——那一行若正被 **dsh-edit-turn**（`data-dshet-hidden`）或 **dsh-rerun-turn**（`data-dsrr-hidden`）按归属属性隐藏着，本插件一恢复就把别人的隐藏一并抹掉（行「复活」）。现在按契约 §4 在本地拷入 `foreignHideOn(row,'dshdt')`：交还自己那份归属属性与折叠样式之前先确认没有别的归属属性，有则**保持 `display:none`**，等对方自己解除；轮次导航标记同理，别人声明隐藏的回合不再留下跳转点。新增 `test/client.test.js`（用 DOM stub 加载真实 client bundle，8 例）。
 
 ## English
+
+**0.3.1** —— the landing-spot selectors are configurable (issue #3).
+
+- The problem: the delete action for a user message only recognised the host's own
+  action strip (`[class*="_actions"]`). When another plugin **shadows** the
+  `conversation.chat.node` user slot and draws its own strip
+  (`dsh-plugin-message-edit` publishes `.mtx-actions`, no underscore), that
+  fragment matches nothing - so the absolute-positioning fallback took over and
+  the trash landed *above* the edit button; once the row entered edit mode even
+  the strip was dismantled and the trash sat on the editor box's top-right corner.
+- The landing spot is now a **configurable selector list** (one per line, first
+  match wins), defaulting to `[class*="mtx-actions"]` and `[class*="_actions"]`.
+  A shadow plugin's author adds their own entry instead of patching this file and
+  losing it on the next upgrade.
+- Which selector a host landed in travels back on `data-dshdt-anchor`, so CSS can
+  shrink the 28px circle to that strip's own metrics (`.mtx-actions` is 26x26 /
+  radius 7).
+- No floating while editing: when the row holds `.mtx-editor` /
+  `.mtx-editor-actions` / `.mtx-editor-outside` / a `textarea`, the floating host
+  hides; the observer re-runs a pass once the editor closes and the button returns
+  by itself. One CSS backstop (`:has(.mtx-editor)`) covers the frame the observer
+  has not reached yet.
+- The plugin settings page gains a multi-line "Action strip selectors" field and a
+  "Reset to defaults" button. A half-typed line is never committed: the textarea
+  holds a draft and commits per line.
+- Blank entries from storage are dropped; a selector the DOM rejects is skipped
+  instead of taking the whole apply pass down.
 
 **0.3.0** —— the observer no longer treats its own writes as news.
 

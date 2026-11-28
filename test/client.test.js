@@ -277,6 +277,9 @@ class StubDocument {
 
 const DEFAULT_PAYLOAD = { ok: true, hidden: [], surface: [3], replyTurns: [], edits: [], markerTurns: [], lastSeq: 3 }
 
+/** The shipped anchor list, restored by tests that override it. */
+const DEFAULT_ANCHOR_NAMES = ['[class*="mtx-actions"]', '[class*="_actions"]']
+
 function createEnv(options = {}) {
   // A caller can hand in a document another module instance already worked on:
   // that is what a re-apply over a live page looks like (new factory, new
@@ -639,6 +642,124 @@ test('the turn-navigation rail drops an emptied turn and closes its slot', async
   assert.equal(marks[1].hasAttribute('data-dshdt-hidden'), false)
   assert.equal(marks[2].style.transform, 'translate3d(0px, 21px, 0px)')
   assert.equal(container.style.height, '32px')
+})
+
+// --- issue #3: the action strip a shadowing plugin publishes ---------------
+//
+// `dsh-plugin-message-edit` shadows conversation.chat.node's user slot and draws
+// its own strip with its own class name (`.mtx-actions`). The host fragment the
+// overlay used to look for (`[class*="_actions"]`) matches nothing there, so the
+// host fell back to absolute positioning and the trash landed above the edit
+// button - and on the editor box itself while a row was being edited.
+
+function addShadowedRow(env, key, { editor = false } = {}) {
+  const row = env.document.createElement('div')
+  row.setAttribute('data-chat-flow-key', key)
+  row.setAttribute('data-chat-turn', '1')
+  if (editor) {
+    // While a row is being edited the shadow plugin dismantles its strip: there
+    // is no anchor left at all, which is exactly the reported situation.
+    const box = env.document.createElement('div')
+    box.setAttribute('class', 'mtx-editor')
+    row.appendChild(box)
+  } else {
+    const bar = env.document.createElement('div')
+    bar.setAttribute('class', 'mtx-row-actions mtx-actions')
+    const own = env.document.createElement('button')
+    own.setAttribute('class', 'mtx-pencil')
+    bar.appendChild(own)
+    row.appendChild(bar)
+  }
+  env.document.body.appendChild(row)
+  return row
+}
+
+test('the delete entry lands in a shadowing plugin own strip, not the floating corner', async () => {
+  const { env, render } = mountOverlay()
+  const row = addShadowedRow(env, 'shadowed')
+  const bar = row.querySelector('.mtx-actions')
+  const snapshot = env.snapshotFor(row)
+
+  render(snapshot)
+  await env.settle()
+
+  const injected = row.querySelectorAll('.dshdt-action-host')
+  assert.equal(injected.length, 1, 'the host is injected once')
+  const host = injected[0]
+  assert.equal(host.parentElement, bar, 'the shadowing strip is the anchor, not the row corner')
+  assert.equal(host.classList.contains('dshdt-floating'), false, 'nothing floats over the edit button')
+  assert.equal(row.classList.contains('dshdt-row'), false, 'the row is not turned into a positioning box')
+  assert.match(host.getAttribute('data-dshdt-anchor'), /mtx-actions/, 'the landed selector travels back for CSS')
+})
+
+test('the host strip still wins when a row carries it', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'hosted', turn: 1, actions: true })
+  const bar = row.querySelector('[class*="_actions"]')
+  render(env.snapshotFor(row))
+  await env.settle()
+  const host = row.querySelectorAll('.dshdt-action-host')[0]
+  assert.equal(host.parentElement, bar, 'the host strip is still the anchor')
+  assert.equal(host.getAttribute('data-dshdt-anchor'), '[class*="_actions"]')
+})
+
+test('an in-place editor owns the corner, so the trash steps out until it closes', async () => {
+  const { env, render } = mountOverlay()
+  const row = addShadowedRow(env, 'editing', { editor: true })
+  const snapshot = env.snapshotFor(row)
+
+  render(snapshot)
+  await env.settle()
+
+  const host = row.querySelectorAll('.dshdt-action-host')[0]
+  assert.ok(host, 'the host is still injected so it can come back')
+  assert.equal(host.style.display, 'none', 'it does not sit on the editor box')
+  assert.equal(host.classList.contains('dshdt-floating'), true, 'no strip is published while editing')
+
+  // The editor closes: the shadow plugin puts its strip back, and the next pass
+  // returns the host to it. No extra listener is needed - the observer re-runs
+  // applyDom.
+  row.querySelector('.mtx-editor').remove()
+  const bar = env.document.createElement('div')
+  bar.setAttribute('class', 'mtx-row-actions mtx-actions')
+  const own = env.document.createElement('button')
+  own.setAttribute('class', 'mtx-pencil')
+  bar.appendChild(own)
+  row.appendChild(bar)
+  env.mutate()
+  await env.settle()
+
+  assert.equal(host.style.display, '', 'the hide is lifted')
+  assert.equal(host.parentElement, bar, 'back in the strip it belongs to')
+})
+
+test('a custom anchor list from storage is honoured, and a junk entry is dropped', async () => {
+  const { env, render } = mountOverlay()
+  env.module.setActionAnchors(['', '[class*="mtx-actions"]', '  ', '[class*="neither"]'])
+  assert.deepEqual(
+    env.module.getPrefs().actionAnchors,
+    ['[class*="mtx-actions"]', '[class*="neither"]'],
+    'blank entries are dropped, a selector that merely matches nothing is kept',
+  )
+  const row = addShadowedRow(env, 'custom')
+  const bar = row.querySelector('.mtx-actions')
+  render(env.snapshotFor(row))
+  await env.settle()
+  assert.equal(row.querySelectorAll('.dshdt-action-host')[0].parentElement, bar)
+  env.module.setActionAnchors(DEFAULT_ANCHOR_NAMES)
+})
+
+test('an unparseable selector in storage does not take the apply pass down', async () => {
+  const { env, render } = mountOverlay()
+  // `:has(` is valid CSS but the DOM rejects it on old engines; a hand-typed
+  // entry like `[` is not a selector at all. Either way the pass must continue.
+  env.module.setActionAnchors(['[class*="mtx-actions"]', '[bad-selector'])
+  const row = addShadowedRow(env, 'tolerant')
+  const bar = row.querySelector('.mtx-actions')
+  render(env.snapshotFor(row))
+  await env.settle()
+  assert.equal(row.querySelectorAll('.dshdt-action-host')[0].parentElement, bar)
+  env.module.setActionAnchors(DEFAULT_ANCHOR_NAMES)
 })
 
 // --- I3 injection idempotency ----------------------------------------------
