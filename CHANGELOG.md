@@ -4,7 +4,7 @@
 
 ## 中文
 
-**未发布** —— 观察者不再把自己写的变更当成新消息。
+**0.3.0** —— 观察者不再把自己写的变更当成新消息。
 
 - 修改记录：`applyDom` 会往它自己监听的 `document.body` 子树里写注入宿主，
   重新插入宿主本身就是一个 childList 变更，于是每次 pass 都会把下一次 pass
@@ -122,7 +122,7 @@
 
 ## English
 
-**Unreleased** —— the observer no longer treats its own writes as news.
+**0.3.0** —— the observer no longer treats its own writes as news.
 
 - The transcript overlay observes `document.body` to pick up rows the host
   appends, and `applyDom` writes injected hosts into that same subtree.
