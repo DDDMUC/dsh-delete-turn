@@ -8,7 +8,10 @@
 //   * §5 / I3 injection idempotency — repeated observer passes reuse the same
 //     button node, never duplicate it, and never disturb a foreign sibling;
 //   * I6 web/desktop isomorphism — relative routes only, no origin or
-//     window.open, no Chromium-only surface.
+//     window.open, no Chromium-only surface;
+//   * pass frequency — a streaming publish or a text-only mutation batch costs
+//     no pass, a frame's records collapse into one, and the gate never starves
+//     the ledger refresh or the self-healing backstop.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
@@ -401,6 +404,14 @@ function createEnv(options = {}) {
       for (const observer of state.observers) if (!observer.disconnected) observer.callback([])
       for (const fn of state.rafQueue.splice(0)) fn()
     },
+    /** Deliver one batch to the live observers, the way the platform does. */
+    deliver(records) {
+      for (const observer of state.observers) if (!observer.disconnected) observer.callback(records)
+    },
+    /** Run whatever the next frame would run, without delivering a batch. */
+    flushFrames() {
+      for (const fn of state.rafQueue.splice(0)) fn()
+    },
     fireTimers() {
       for (const timer of state.timers.splice(0)) timer.fn()
     },
@@ -455,12 +466,17 @@ function mountOverlay(options = {}) {
   const t = (key) => (dict && dict.zh[key]) || key
   const render = (snapshot) => {
     for (const cleanup of env.state.cleanups.splice(0)) cleanup()
-    return entry.Component({
+    const tree = entry.Component({
       useChat: (selector) => selector(snapshot),
       useDeletion: (selector) => selector(injected.hooks.deletion.getSnapshot()),
       controller: injected.controller,
       t,
     })
+    // The pass is coalesced to the next frame now, so a render hands the
+    // scheduler its inputs and the frame that follows runs it. Flushing here is
+    // what the browser would do before the next paint.
+    for (const fn of env.state.rafQueue.splice(0)) fn()
+    return tree
   }
   return { env, controller: injected.controller, render, spec: entry.spec }
 }
@@ -629,8 +645,11 @@ test('the turn-navigation rail drops an emptied turn and closes its slot', async
   render(snapshot)
   assert.equal(marks[2].style.transform, 'translate3d(0px, 21px, 0px)', 'the host spacing is untouched')
 
-  // Every row of turn 2 is gone, so the turn no longer appears in the view.
+  // Every row of turn 2 is gone, so the turn no longer appears in the view. A
+  // collapse is a host re-render, which is what wakes the pass; the rail reads
+  // layout, and layout alone carries no mutation.
   second.rectHeight = 0
+  env.mutate()
   render(snapshot)
   assert.equal(marks[1].getAttribute('data-dshdt-hidden'), '1', 'the emptied turn keeps no mark')
   assert.equal(marks[2].style.transform, 'translate3d(0px, 11px, 0px)', 'the next live mark closes the gap')
@@ -638,6 +657,7 @@ test('the turn-navigation rail drops an emptied turn and closes its slot', async
 
   // Content comes back: the mark and the host's own spacing return.
   second.rectHeight = 20
+  env.mutate()
   render(snapshot)
   assert.equal(marks[1].hasAttribute('data-dshdt-hidden'), false)
   assert.equal(marks[2].style.transform, 'translate3d(0px, 21px, 0px)')
@@ -950,8 +970,10 @@ test('a second live instance adopts the existing host node instead of rebuilding
 
   // The old instance is torn down afterwards (a reload racing a re-apply). Its
   // sweep takes that node out; the live instance still holds it and puts it
-  // back, which is the self-healing we want.
+  // back, which is the self-healing we want. The teardown is a host-side change
+  // the live instance sees as a batch; nothing else would wake it.
   first.env.dispose()
+  second.env.mutate()
   second.render(snapshot)
   const settled = row.querySelectorAll('.dshdt-action-host')
   assert.equal(settled.length, 1, 'exactly one host once the old instance is gone')
@@ -1531,4 +1553,180 @@ test('a row missing from the snapshot still gets the delete entry when its key n
   render(snapshot)
 
   assert.equal(row.querySelectorAll('.dshdt-action').length, 1, 'the row action is injected')
+})
+
+
+// --- the pass scheduler: cost must not follow the output rate -----------------
+//
+// A streaming reply publishes a new ChatSnapshot object every few frames. The
+// pass used to run synchronously from the effect that received it, so a faster
+// answer cost more: two document-wide queries and one forced layout per row, per
+// publish. The pass is coalesced to one per frame and gated on the inputs it
+// reads, so a publish that only changes text is a no-op.
+
+/** Count the array queries a pass performs, without counting the gate's own. */
+function countPasses(document) {
+  const counter = { count: 0 }
+  const original = document.querySelectorAll.bind(document)
+  document.querySelectorAll = (selector) => {
+    if (selector === '[data-chat-flow-key]') counter.count += 1
+    return original(selector)
+  }
+  return counter
+}
+
+test('a streaming publish that only changes text runs no pass', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  // Every frame of a streaming reply hands over a fresh snapshot object with the
+  // same rows and the same node scopes: that is pure text, and it must cost
+  // nothing on the DOM.
+  for (let frame = 0; frame < 30; frame += 1) render(env.snapshotFor(row))
+
+  assert.equal(passes.count, 0, 'a new snapshot object carrying the same nodes runs no pass')
+  assert.equal(row.querySelectorAll('.dshdt-action').length, 1, 'the injected host is still exactly one')
+})
+
+test('a text-only mutation batch does not wake a pass', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  // Streamed markdown rewriting a text node. A text node cannot carry a flow
+  // key, open an editor or publish an action strip, so it is not news.
+  env.deliver([{ type: 'childList', addedNodes: [{ nodeType: 3, data: 'tok' }], removedNodes: [] }])
+  env.flushFrames()
+
+  assert.equal(passes.count, 0, 'text churn never costs a pass')
+})
+
+test('a burst of host changes collapses into one pass per frame', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+  const added = env.document.createElement('div')
+
+  for (let index = 0; index < 10; index += 1) {
+    env.deliver([{ type: 'childList', addedNodes: [added], removedNodes: [] }])
+  }
+  assert.equal(passes.count, 0, 'nothing runs synchronously')
+  env.flushFrames()
+
+  assert.equal(passes.count, 1, 'ten records in one frame are one pass')
+})
+
+test('a controller publish still runs a pass', async () => {
+  const { env, render, controller } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  controller.setSelecting(true)
+  render(env.snapshotFor(row))
+  env.flushFrames()
+
+  assert.equal(passes.count, 1, 'a view the pass reads (the selection mode) is not gated')
+})
+
+test('a node whose scope changed still runs a pass', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  // Same key and seq, different kind: this is what a step finishing looks like
+  // (its final node gains a message id), and the gates on that row must follow.
+  render({ nodes: new Map([['k1', { kind: 'assistant-step', data: { seq: 3 }, anchorSeq: 3 }]]) })
+  env.flushFrames()
+
+  assert.equal(passes.count, 1, 'a changed node scope is not gated')
+})
+
+test('a gated-out frame still asks the ledger to refresh', async () => {
+  const { env, render, controller } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  // seq 9 is past the snapshot's lastSeq (3): the pass would ask for a refresh.
+  render(env.snapshotFor(row, { k1: 9 }))
+  await env.settle()
+  render(env.snapshotFor(row, { k1: 9 }))
+  const passes = countPasses(env.document)
+  let refreshes = 0
+  const original = controller.requestRefresh.bind(controller)
+  controller.requestRefresh = () => {
+    refreshes += 1
+    return original()
+  }
+
+  render(env.snapshotFor(row, { k1: 9 }))
+  env.flushFrames()
+
+  assert.equal(passes.count, 0, 'the pass itself was gated out')
+  assert.equal(refreshes, 1, 'but the ledger refresh still runs, outside the gate')
+})
+
+test('the safety tick runs a pass even when the gate sees no change', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  // Nothing changed that the gate can see: no publish, no mutation, no node
+  // scope. The 2 s backstop is what still re-checks layout the observer cannot
+  // attribute (a CSS-collapsed rail mark, a host swept by a racing reload).
+  env.fireTimers()
+  env.flushFrames()
+
+  assert.equal(passes.count, 1, 'the backstop pass is not gated')
+})
+
+test('a batch that also names a host node still wakes a pass', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  const own = env.document.createElement('span')
+  own.className = 'dshdt-action-host'
+  own.setAttribute('data-dshdt-action-host', '1')
+  const host = env.document.createElement('div')
+  env.deliver([{ type: 'childList', addedNodes: [own, host], removedNodes: [] }])
+  env.flushFrames()
+
+  assert.equal(passes.count, 1, 'one foreign element in the batch is enough')
+})
+
+test('a batch naming only our own node and text is not news', async () => {
+  const { env, render } = mountOverlay()
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  await env.settle()
+  render(env.snapshotFor(row))
+  const passes = countPasses(env.document)
+
+  const own = env.document.createElement('span')
+  own.className = 'dshdt-action-host'
+  const text = { nodeType: 3, data: 'tok' }
+  env.deliver([{ type: 'childList', addedNodes: [own, text], removedNodes: [] }])
+  env.flushFrames()
+
+  assert.equal(passes.count, 0, 'our own host plus text is still not news')
 })
