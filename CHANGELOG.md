@@ -4,6 +4,30 @@
 
 ## 中文
 
+**0.3.2** —— 流式输出不再按帧跑全量扫描（开销不再随出字速度增长）。
+
+- 问题：回复流式输出时，聊天快照每几帧就是一个**新对象**；overlay 的 effect 依赖整个
+  快照，并在 effect 里**同步**跑一趟全量 pass。于是每发布一次快照就跑一趟：全文档两遍
+  `[data-chat-flow-key]` 查询、逐行 `getBoundingClientRect()`（强制布局）、每个导航标记
+  一次 `style.transform` 写入。出字越快、发布越密，开销越大 —— 这就是「一直在输出当前
+  步骤时越用越卡」的来源。
+- pass 现在由**每会话一个调度器**按帧合并（一帧最多一趟），并用它真正读取的输入门控：
+  - `view`：控制器发布过（删除了、账本刷新了、对话框或多选变了）；
+  - 节点签名：某个节点的 kind/作用域变了（一步结束、`finalNode` 拿到 messageId、工具卡
+    拿到 root seq）；
+  - `domVersion`：观察者看到的不属于本插件的节点增删（行挂载、编辑器打开、外部操作栏出现）。
+  流式帧这三样都不变，于是每帧只剩一次廉价哈希，不再有 pass。
+- 观察者从「每次发布重建一个」改为**每会话一个**：不再每帧断开重连，也不会丢掉一帧的记录。
+- **纯文本变更不再唤醒 pass**：文本节点不可能带 flow key、开编辑器或发布操作栏，那只是流式
+  markdown 在原地重写。这一条单独就掐断了「出字越快越贵」。
+- 账本刷新（`/state`）**不在门控内**：3 秒节流的 fetch 必须照跑，否则转录越长，账本越不知道
+  自己新追加的 seq。
+- 兜底：每 2 秒一次强制 pass（隐藏标签页不跑），覆盖「没有 childList 变更但布局变了」的情况
+  —— CSS 折叠掉的导航标记、插件重载与本实例竞争时被扫掉的宿主 —— 保证页面自愈。
+- 新增 9 条回归测试：30 帧流式发布 0 次 pass、文本批次不唤醒、自有节点与文本混在批次里
+  也不唤醒（同批次里有宿主元素仍会）、10 条记录一帧合并成 1 趟、视图变化与节点作用域
+  变化照跑、门控外仍会请求账本刷新、2 秒兜底照跑。
+
 **0.3.1** —— 落点选择器可配置（issue #3）。
 
 - 问题：用户消息的删除按钮只认宿主自己的操作栏（`[class*="_actions"]`）。当另一个插件
@@ -139,6 +163,41 @@
 - **修复：兄弟插件隐藏的行，本插件不再替它显示出来**。旧的「恢复可见」分支无条件把 `row.style.display` 清成 `''`——那一行若正被 **dsh-edit-turn**（`data-dshet-hidden`）或 **dsh-rerun-turn**（`data-dsrr-hidden`）按归属属性隐藏着，本插件一恢复就把别人的隐藏一并抹掉（行「复活」）。现在按契约 §4 在本地拷入 `foreignHideOn(row,'dshdt')`：交还自己那份归属属性与折叠样式之前先确认没有别的归属属性，有则**保持 `display:none`**，等对方自己解除；轮次导航标记同理，别人声明隐藏的回合不再留下跳转点。新增 `test/client.test.js`（用 DOM stub 加载真实 client bundle，8 例）。
 
 ## English
+
+**0.3.2** —— a streaming reply no longer costs one full pass per frame.
+
+- The problem: while a reply streams, the chat snapshot is a NEW object every few
+  frames, and the overlay's effect depended on the whole snapshot and ran a full
+  pass **synchronously** from that effect. So every publish ran one: two
+  document-wide `[data-chat-flow-key]` queries, a `getBoundingClientRect()` per row
+  (forced layout) and a `style.transform` write per rail mark. The faster the
+  output, the denser the publishes, the higher the cost - exactly the "it gets
+  heavier while the current step keeps streaming" report.
+- The pass is now coalesced to one per frame by **one scheduler per session**, and
+  gated on the inputs it actually reads:
+  - `view`: the controller published (a deletion landed, the ledger refreshed,
+    the dialog or the selection changed);
+  - a node signature: a node's kind or scope changed (a step finished and its
+    `finalNode` gained a message id, a tool card got its root seq);
+  - `domVersion`: the observer saw a node it cannot attribute to this plugin
+    added or removed (a row mounted, an editor opened, a foreign strip appeared).
+  A streaming frame changes none of the three, so a frame costs one cheap hash
+  and no pass.
+- One observer per session instead of one per publish: no reconnect every frame,
+  and no frame's records dropped by the teardown.
+- **A text-only batch no longer wakes a pass**: a text node cannot carry a flow
+  key, open an editor or publish an action strip - it is streamed markdown being
+  rewritten in place. This alone is what decoupled the cost from the token rate.
+- The ledger refresh (`/state`) stays **outside the gate**: the 3 s throttled fetch
+  must keep running, or a growing transcript would never learn its own new seqs.
+- Backstop: a forced pass every 2 s (skipped while the tab is hidden) covers
+  "layout changed but no childList mutation" - a rail mark whose row collapsed by
+  CSS, a host swept by a reload racing this instance - so the page self-heals.
+- Nine regression tests: 30 streaming publishes run 0 passes, a text batch does not
+  wake one, a batch of our own node plus text does not either (a foreign element in
+  the same batch still does), ten records in a frame collapse into one pass, a view
+  or node-scope change still runs one, the ledger refresh still fires when the pass
+  is gated out, and the 2 s backstop still runs.
 
 **0.3.1** —— the landing-spot selectors are configurable (issue #3).
 

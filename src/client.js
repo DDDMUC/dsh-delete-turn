@@ -37,6 +37,12 @@ window.__ModuleLoader__.load({
     // trip, so a host that is struggling is not polled harder the worse it gets.
     const REFRESH_INTERVAL_MS = 3000
     const REFRESH_BACKOFF_FACTOR = 4
+    // A forced pass this often, whatever the gate says. Some things a pass reads
+    // change without a childList mutation it can see: a rail mark whose row
+    // collapsed by CSS, a host swept by a reload racing this instance. One cheap
+    // pass per interval keeps the page self-healing without letting the cost
+    // follow any event rate.
+    const PASS_SAFETY_INTERVAL_MS = 2000
 
     // --- preferences ----------------------------------------------------------
     //
@@ -1048,6 +1054,37 @@ window.__ModuleLoader__.load({
       return true
     }
 
+    /**
+     * Whether a delivered batch can change anything a pass reads.
+     *
+     * A text node cannot carry a flow key, open an in-place editor or publish an
+     * action strip, so a batch that only inserts or removes text is the host
+     * rewriting streamed markdown in place - not news for this plugin. Waking a
+     * pass for it is what made the pass rate follow the token rate.
+     *
+     * An empty batch is a hand-driven pass (tests and diagnostics deliver one on
+     * purpose), so it always counts.
+     *
+     * @param records - the records the observer delivered.
+     * @returns true when the batch is worth a pass.
+     */
+    function mutationWakesPass(records) {
+      if (!Array.isArray(records) || records.length === 0) return true
+      for (const record of records) {
+        if (record === null || typeof record !== 'object' || record.type !== 'childList') continue
+        const nodes = Array.from(record.addedNodes || []).concat(Array.from(record.removedNodes || []))
+        for (const node of nodes) {
+          if (node === null || typeof node !== 'object') continue
+          if (node.nodeType !== 1) continue
+          // A batch that also names one of our own hosts is still not news on its
+          // own: `isOwnMutationBatch` only filters batches made of NOTHING else.
+          if (isOwnNode(node)) continue
+          return true
+        }
+      }
+      return false
+    }
+
     function isThinkHost(host) {
       return host.getAttribute(THINK_MARK) === '1' || host.classList.contains(THINK_CLASS)
     }
@@ -1664,6 +1701,169 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // --- pass scheduler -------------------------------------------------------
+    //
+    // A streaming reply hands the overlay a NEW ChatSnapshot object every few
+    // frames, and the pass used to run synchronously from the effect that
+    // received it - one full pass per publish, so the cost grew with the output
+    // rate. A pass is O(rows): two document-wide queries, one forced layout per
+    // row for the rail, one style write per rail mark. A text delta can change
+    // none of that - not a row's scope, not its visibility, not the row set.
+    //
+    // So the pass is coalesced to one per frame and gated on the inputs it
+    // actually reads:
+    //
+    //   * `view`  - the controller published: a deletion landed, the ledger
+    //               refreshed, the dialog or the selection changed;
+    //   * `hash`  - a node's kind or scope changed (a step finished and its
+    //               final message id appeared, a tool card got its root seq);
+    //   * `domVersion` - a node the observer cannot attribute to this plugin was
+    //               added or removed: a row mounted, an editor opened, a foreign
+    //               action strip appeared.
+    //
+    // Nothing a streaming frame changes is in that list, so the cost of a
+    // running reply is one cheap hash per frame instead of one pass per frame.
+    // The ledger refresh is NOT gated: it is a 3 s throttled fetch, and a gate
+    // must never be able to starve it (a quiet transcript would never learn
+    // about the seqs it just appended).
+
+    /**
+     * One frame-coalesced pass queue per controller (one per open session, so a
+     * second mounted transcript cannot overwrite the first one's gate).
+     */
+    class PassScheduler {
+      constructor() {
+        this.refs = { snapshot: undefined, view: undefined, controller: undefined, t: undefined }
+        this.frame = null
+        this.forced = false
+        this.domVersion = 0
+        this.lastDomVersion = -1
+        this.lastView = null
+        this.lastHash = -1
+      }
+
+      /** Hand the scheduler the inputs the next frame should read. */
+      setInputs(snapshot, view, controller, t) {
+        this.refs.snapshot = snapshot
+        this.refs.view = view
+        this.refs.controller = controller
+        this.refs.t = t
+        this.schedule()
+      }
+
+      /**
+       * Ask for a pass on the next frame, at most once per frame.
+       *
+       * @param force - run even when the gate sees no change (a hand-driven pass).
+       */
+      schedule(force) {
+        if (force === true) this.forced = true
+        if (this.frame !== null) return
+        const run = () => {
+          this.frame = null
+          this.run()
+        }
+        this.frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : window.setTimeout(run, 16)
+      }
+
+      /** A host node the observer cannot attribute to this plugin changed. */
+      markDomChanged() {
+        this.domVersion += 1
+        this.schedule()
+      }
+
+      run() {
+        const { snapshot, view, controller, t } = this.refs
+        if (snapshot === undefined || view === undefined || controller === undefined) return
+        if (!snapshot || typeof snapshot.nodes?.get !== 'function') return
+        const { hash, maxSeq } = passInputs(snapshot)
+        // Outside the gate on purpose: this is one throttled fetch, and skipping
+        // it would freeze the ledger exactly while the transcript is growing.
+        if (view.surfaceReady === true && maxSeq > view.surfaceThrough) controller.requestRefresh()
+        if (!this.forced && hash === this.lastHash && view === this.lastView && this.domVersion === this.lastDomVersion) return
+        this.forced = false
+        this.lastHash = hash
+        this.lastView = view
+        this.lastDomVersion = this.domVersion
+        applyDom(snapshot, view, controller, t)
+      }
+
+      /** Drop the inputs so a pass queued for a closed session does nothing. */
+      clear() {
+        this.refs.snapshot = undefined
+        this.refs.view = undefined
+        this.refs.controller = undefined
+      }
+    }
+
+    const schedulers = new WeakMap()
+
+    /**
+     * The scheduler belonging to `controller`, created on first use.
+     *
+     * @param controller - the per-session deletion controller.
+     * @returns its pass scheduler.
+     */
+    function schedulerFor(controller) {
+      let scheduler = schedulers.get(controller)
+      if (scheduler === undefined) {
+        scheduler = new PassScheduler()
+        schedulers.set(controller, scheduler)
+      }
+      return scheduler
+    }
+
+    /**
+     * A cheap FNV-1a over every node field a pass reads, plus the highest seq it
+     * names.
+     *
+     * Deliberately allocation-free per node: this runs on every frame while a
+     * reply streams, so it may read properties but must not build objects,
+     * arrays or strings per row. `order` is missing on a hand-built snapshot
+     * (tests, diagnostics), so the store's own key order stands in.
+     *
+     * @param snapshot - the chat snapshot the pass would read.
+     * @returns the signature and the highest seq any node names.
+     */
+    function passInputs(snapshot) {
+      const nodes = snapshot.nodes
+      const order = Array.isArray(snapshot.order) ? snapshot.order : Array.from(nodes.keys())
+      let hash = 0x811c9dc5
+      let maxSeq = -1
+      const mix = (value) => {
+        hash ^= value | 0
+        hash = Math.imul(hash, 0x01000193)
+      }
+      const mixText = (text) => {
+        for (let index = 0; index < text.length; index += 1) mix(text.charCodeAt(index))
+      }
+      for (const key of order) {
+        const node = nodes.get(key)
+        if (node === undefined || node === null) {
+          mixText(String(key))
+          continue
+        }
+        const data = node.data || {}
+        const root = data.root
+        const final = data.finalNode
+        const closing = data.closing
+        mixText(typeof node.kind === 'string' ? node.kind : '')
+        mix(typeof node.anchorSeq === 'number' ? node.anchorSeq : 0)
+        mix(typeof data.seq === 'number' ? data.seq : -1)
+        mix(typeof data.turn === 'number' ? data.turn : -1)
+        mix(root && typeof root.seq === 'number' ? root.seq : -1)
+        mix(final && typeof final.seq === 'number' ? final.seq : -1)
+        mix(final && final.messageId !== undefined ? 1 : 0)
+        mix(closing && typeof closing.seq === 'number' ? closing.seq : -1)
+        if (typeof node.anchorSeq === 'number' && node.anchorSeq > maxSeq) maxSeq = node.anchorSeq
+        if (typeof data.seq === 'number' && data.seq > maxSeq) maxSeq = data.seq
+        if (root && typeof root.seq === 'number' && root.seq > maxSeq) maxSeq = root.seq
+        if (final && typeof final.seq === 'number' && final.seq > maxSeq) maxSeq = final.seq
+        if (closing && typeof closing.finalNode?.seq === 'number' && closing.finalNode.seq > maxSeq) maxSeq = closing.finalNode.seq
+      }
+      return { hash: hash >>> 0, maxSeq }
+    }
+
     // --- react entries --------------------------------------------------------
 
     function AssistantAction({ messageId, useDeletion, controller, t }) {
@@ -1857,31 +2057,59 @@ window.__ModuleLoader__.load({
         controller.load()
       }, [controller])
 
+      // Feed the scheduler; never run a pass here. A streaming reply replaces
+      // `snapshot` every few frames, so running from this effect made the cost
+      // proportional to the output rate. The scheduler reads the newest inputs
+      // on the next frame and skips the pass when they say nothing changed.
+      const scheduler = schedulerFor(controller)
       react.useEffect(() => {
-        if (snapshot === undefined) return undefined
-        let scheduled = false
-        const run = () => {
-          scheduled = false
-          applyDom(snapshot, view, controller, t)
-        }
-        run()
-        // `applyDom` writes into the subtree this observer watches, so a pass
-        // that moves an injected host is delivered straight back here. Reacting
-        // to that batch would schedule the next pass for a change this plugin
-        // itself just made - a self-feeding loop that never settles. Only a
-        // batch naming a node the host drew is worth another pass.
+        scheduler.setInputs(snapshot, view, controller, t)
+      }, [scheduler, snapshot, view, controller, t])
+
+      // One observer per session, not one per publish. The callback reads the
+      // scheduler's current inputs, so re-creating it on every new snapshot was
+      // pure churn (and the teardown could drop a frame's worth of records).
+      //
+      // `applyDom` writes into the subtree this observer watches, so a pass that
+      // moves an injected host is delivered straight back here. Reacting to that
+      // batch would schedule the next pass for a change this plugin itself just
+      // made - the loop measured in 0.3.0. Only a batch naming a node the host
+      // drew is worth another pass, and only when that node is an element: a
+      // text-only batch is streamed markdown being rewritten, not news.
+      const watching = snapshot !== undefined
+      react.useEffect(() => {
+        if (!watching) return undefined
         const observer = new MutationObserver((records) => {
           if (isOwnMutationBatch(records)) return
-          if (scheduled) return
-          scheduled = true
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
-          else window.setTimeout(run, 16)
+          if (!mutationWakesPass(records)) return
+          if (!Array.isArray(records) || records.length === 0) {
+            // A hand-driven pass: run it even though the gate may see no change.
+            scheduler.schedule(true)
+            return
+          }
+          scheduler.markDomChanged()
         })
         observer.observe(document.body, { childList: true, subtree: true })
+        // Self-healing tick: see PASS_SAFETY_INTERVAL_MS. Chained rather than
+        // setInterval so a hidden tab stops paying for it entirely.
+        let tick = null
+        const arm = () => {
+          tick = window.setTimeout(() => {
+            if (typeof document !== 'undefined' && document.hidden === true) {
+              arm()
+              return
+            }
+            scheduler.schedule(true)
+            arm()
+          }, PASS_SAFETY_INTERVAL_MS)
+        }
+        arm()
         return () => {
           observer.disconnect()
+          scheduler.clear()
+          if (tick !== null && typeof window.clearTimeout === 'function') window.clearTimeout(tick)
         }
-      }, [snapshot, view, controller, t])
+      }, [controller, watching])
 
       return jsxs(Fragment, {
         // The slot root carries this plugin's namespace as well (I3). It is
