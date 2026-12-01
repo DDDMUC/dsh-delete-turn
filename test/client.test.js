@@ -323,7 +323,17 @@ function createEnv(options = {}) {
     setTimeout: (fn, ms) => { state.timers.push({ fn, ms }); return state.timers.length },
     clearTimeout: () => {},
   }
-  const requestAnimationFrame = (fn) => { state.rafQueue.push(fn); return state.rafQueue.length }
+  // `syncFrames` models an environment whose requestAnimationFrame runs the
+  // callback BEFORE returning (a stub, a polyfill, a reduced-motion path) and
+  // returns no handle - the case that used to wedge the overlay's scheduler.
+  const requestAnimationFrame = (fn) => {
+    if (options.syncFrames === true) {
+      fn()
+      return undefined
+    }
+    state.rafQueue.push(fn)
+    return state.rafQueue.length
+  }
   const react = {
     useEffect(effect) {
       const cleanup = effect()
@@ -1606,6 +1616,29 @@ test('a text-only mutation batch does not wake a pass', async () => {
   env.flushFrames()
 
   assert.equal(passes.count, 0, 'text churn never costs a pass')
+})
+
+test('a frame callback delivered before requestAnimationFrame returns does not wedge the scheduler', async () => {
+  // A stub, a polyfill or a reduced-motion path can run the callback before
+  // `requestAnimationFrame` returns. Watching the returned HANDLE as "a pass is
+  // already queued" then left it `undefined` (the callback had cleared it to
+  // null first), and the `!== null` guard refused every later pass for the rest
+  // of the session - the overlay would stop tracking the transcript entirely.
+  //
+  // The assertion therefore has to move the node signature each round: an
+  // unchanged signature is CORRECTLY gated out (0 passes), so counting those
+  // would prove nothing. A scope change is what must still reach applyDom.
+  const { env, render } = mountOverlay({ syncFrames: true })
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  const passes = countPasses(env.document)
+
+  for (let round = 3; round <= 5; round += 1) {
+    // A fresh seq per round: the gate must see a changed signature and pass.
+    const snapshot = env.snapshotFor(row, { k1: round })
+    render(snapshot)
+    env.flushFrames()
+  }
+  assert.equal(passes.count, 3, 'every round still reaches applyDom: ' + passes.count)
 })
 
 test('a burst of host changes collapses into one pass per frame', async () => {

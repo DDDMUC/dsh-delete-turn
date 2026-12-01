@@ -4,6 +4,12 @@
 
 ## 中文
 
+**0.3.3** —— 调度器的排队标志改用布尔值，同步 rAF 下不再卡死。
+
+- 问题：`PassScheduler.schedule()` 把 `requestAnimationFrame` 的**返回值**当作「已有一趟排队」的标志，守卫写的是 `!== null`。当环境里的 rAF **同步执行**回调时（测试桩、polyfill、跳过动画的路径），回调先跑完把标志清成 `null`，rAF 随后才返回 `undefined` —— 于是标志变成 `undefined`，`undefined !== null` 成立，此后每一趟都被守卫拦下，这一整个会话再也不会有 pass。
+- 改法：判断「有没有排队」改成独立的布尔字段 `pending`，`frameHandle` 只用来记录句柄。同步 rAF 时回调自己把 `pending` 清回 `false`，返回的句柄不参与判断；异步时 `pending` 保持到回调触发，一帧合并一趟的语义不变。`clear()` 一并重置 `pending` / `forced` / `frameHandle`。
+- 行为不变：真实浏览器里 rAF 是异步的，合并与门控逻辑一个字没动。
+
 **0.3.2** —— 流式输出不再按帧跑全量扫描（开销不再随出字速度增长）。
 
 - 问题：回复流式输出时，聊天快照每几帧就是一个**新对象**；overlay 的 effect 依赖整个
@@ -163,6 +169,12 @@
 - **修复：兄弟插件隐藏的行，本插件不再替它显示出来**。旧的「恢复可见」分支无条件把 `row.style.display` 清成 `''`——那一行若正被 **dsh-edit-turn**（`data-dshet-hidden`）或 **dsh-rerun-turn**（`data-dsrr-hidden`）按归属属性隐藏着，本插件一恢复就把别人的隐藏一并抹掉（行「复活」）。现在按契约 §4 在本地拷入 `foreignHideOn(row,'dshdt')`：交还自己那份归属属性与折叠样式之前先确认没有别的归属属性，有则**保持 `display:none`**，等对方自己解除；轮次导航标记同理，别人声明隐藏的回合不再留下跳转点。新增 `test/client.test.js`（用 DOM stub 加载真实 client bundle，8 例）。
 
 ## English
+
+**0.3.3** —— the scheduler's queue flag is a boolean, so a synchronous rAF cannot wedge it.
+
+- The problem: `PassScheduler.schedule()` used the **return value** of `requestAnimationFrame` as the "a pass is already queued" flag, guarding with `!== null`. When the environment's rAF runs its callback **synchronously** (a test stub, a polyfill, a reduced-motion path), the callback clears the flag to `null` before rAF returns `undefined` - so the flag ends up `undefined`, `undefined !== null` holds, and every later pass is refused for the rest of the session.
+- The fix: "is a pass queued" is now its own boolean field `pending`, with `frameHandle` kept only to record the handle. A synchronous rAF clears `pending` from inside the callback and the returned handle takes no part in the check; with an asynchronous rAF `pending` stays set until the callback runs, so coalescing to one pass per frame is unchanged. `clear()` resets `pending` / `forced` / `frameHandle` as well.
+- No behaviour change: in a real browser rAF is asynchronous and the coalescing and gate logic is untouched.
 
 **0.3.2** —— a streaming reply no longer costs one full pass per frame.
 

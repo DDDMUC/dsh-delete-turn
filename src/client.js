@@ -1734,7 +1734,14 @@ window.__ModuleLoader__.load({
     class PassScheduler {
       constructor() {
         this.refs = { snapshot: undefined, view: undefined, controller: undefined, t: undefined }
-        this.frame = null
+        // `pending` is the only thing the guard reads; `frameHandle` exists
+        // solely so a later cancel could find the callback. Keeping the flag
+        // separate matters because a rAF that runs its callback SYNCHRONOUSLY
+        // (a test stub, a polyfill, a reduced-motion path) finishes before it
+        // returns, and the handle it returns is then useless as a "is a pass
+        // already queued?" signal.
+        this.pending = false
+        this.frameHandle = undefined
         this.forced = false
         this.domVersion = 0
         this.lastDomVersion = -1
@@ -1758,12 +1765,17 @@ window.__ModuleLoader__.load({
        */
       schedule(force) {
         if (force === true) this.forced = true
-        if (this.frame !== null) return
+        if (this.pending === true) return
+        this.pending = true
         const run = () => {
-          this.frame = null
+          this.pending = false
+          this.frameHandle = undefined
           this.run()
         }
-        this.frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : window.setTimeout(run, 16)
+        // A synchronous rAF runs `run` before returning, which clears `pending`
+        // again - so the flag is already correct either way, and a later
+        // schedule is not swallowed.
+        this.frameHandle = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : window.setTimeout(run, 16)
       }
 
       /** A host node the observer cannot attribute to this plugin changed. */
@@ -1793,6 +1805,10 @@ window.__ModuleLoader__.load({
         this.refs.snapshot = undefined
         this.refs.view = undefined
         this.refs.controller = undefined
+        this.refs.t = undefined
+        this.pending = false
+        this.forced = false
+        this.frameHandle = undefined
       }
     }
 
