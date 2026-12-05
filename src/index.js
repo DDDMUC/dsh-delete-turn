@@ -519,6 +519,90 @@ async function stopActiveTurn(ctx, sessionId, events) {
   }
 }
 
+/**
+ * 一段被 replace 遮蔽的节点，在宿主固定启发式下的价格之和。
+ *
+ * 投影只认标量 `shadowedTokenCount`，所以这里把每个被遮蔽节点分别折成消息再取价，
+ * 加起来就是这段区间的价格。取不到估算器（或节点折不出消息）时返回 0 —— 那等价于
+ * 「不扣价」，与没有计量事件时的旧行为一致，不会把账算错成负数。
+ *
+ * @param ctx - 插件 ctx（`ctx.tokenMeter` 由宿主注入）。
+ * @param session - 已解析的会话（提供 `deriveEventMessage` / `eventAt`）。
+ * @param events - 当前日志（按 seq 取事件）。
+ * @param shadowed - 被替换的 seq 列表。
+ * @returns 这段区间的启发式 token 价格；估不出时为 0。
+ */
+/**
+ * 把若干 (type, data, intent?) 作为**一批**提交。
+ *
+ * 宿主 `Session.append` 在第一个参数是数组时走 `#appendEvents`：先把整批事件送上
+ * `surfaceManager.prepareBatch` 做表面计划，任何一条不合格都在写日志**之前**抛出，
+ * 一条都不落。这就是这里要的原子性 —— 计量事件和它定价的 replace 必须同生共死。
+ *
+ * 老宿主（或不支持批量的替身）退回逐条写：那条路没有原子性，但形状不变，调用方
+ * 按同一个「最后一条是载体」读结果。
+ *
+ * @param session - 已解析的会话。
+ * @param members - `[[type, data], [type, data, intent], ...]`，顺序即提交顺序。
+ * @returns 落地的 `{ seq }` 列表，最后一条是载体。
+ */
+function batchAppend(session, members) {
+  // 批量写只在较新的宿主里有：`append` 的第一参数不是字符串时，0.2.2 起才走
+  // `#appendEvents`（整批先过 `prepareBatch`，不合格就一条都不写）。0.2.1 只有
+  // `append(type, data, ...opts)`，把数组当 type 会直接抛。所以**先看签名**，
+  // 不拿真数据去试探 —— 试探失败时日志可能已经被写过。
+  if (supportsBatchAppend(session)) {
+    const bulk = session.append(members)
+    if (Array.isArray(bulk)) return bulk
+  }
+  const landed = []
+  for (const [type, data, intent] of members) {
+    landed.push(intent === undefined ? session.append(type, data) : session.append(type, data, intent))
+  }
+  return landed
+}
+
+/**
+ * 这个 session 的 `append` 认不认「一次提交一批」。
+ *
+ * 判据是宿主自己的实现：`Session.append` 在第一个参数不是字符串时调 `#appendEvents`，
+ * 那段源码里有 `appendEvents` 这个名字（私有方法在 `Function.prototype.toString`
+ * 里可见）。读源码判能力，比拿真实数据试探安全 —— 试探失败在旧宿主上会留下半条日志。
+ *
+ * @param session - 已解析的会话。
+ * @returns 认批量就是 true。
+ */
+function supportsBatchAppend(session) {
+  try {
+    if (typeof session.append !== 'function') return false
+    return /appendEvents/.test(Function.prototype.toString.call(session.append))
+  } catch {
+    return false
+  }
+}
+
+function shadowPriceOf(ctx, session, events, shadowed) {
+  const meter = ctx.get('tokenMeter')
+  if (!meter || typeof meter.estimateMessage !== 'function') return 0
+  if (!Array.isArray(shadowed) || shadowed.length === 0) return 0
+  const bySeq = new Map(events.map((event) => [event.seq, event]))
+  let total = 0
+  for (const seq of shadowed) {
+    if (!Number.isSafeInteger(seq)) continue
+    const event = bySeq.get(seq)
+    if (event === undefined) continue
+    try {
+      const message = typeof session.deriveEventMessage === 'function' ? session.deriveEventMessage(event) : null
+      if (message === null || message === undefined) continue
+      const tokens = meter.estimateMessage(message)
+      if (Number.isSafeInteger(tokens) && tokens > 0) total += tokens
+    } catch {
+      // 单个节点折不出消息：它本就不计价，跳过这一项。
+    }
+  }
+  return total
+}
+
 async function deleteTarget(ctx, sessionId, body) {
   // Two shapes: one target (`mode` + address) or a multi-select batch
   // (`targets`). Both end in the SAME append path - a batch is just several
@@ -619,9 +703,54 @@ async function deleteTarget(ctx, sessionId, body) {
       carrierSource.deletedTurn = plan.turn
       carrierSource.deleteIndex = deleteOrdinal
     }
-    let replacement
+    // 计量事件：把这段被替换区间的价格先写出来。
+    //
+    // 宿主的 `@deepseek-ai/dsh-token-meter` 用「影子价格」协议折叠 replace：它的三个
+    // 投影（`surface-projection` / `breakdown-projection` / `contextPressure`）只把
+    // **紧跟**在 `compaction/summary` 或 `compaction/prune` 之后的 replace 当有计量，
+    // 其余 replace 一律按「零增量」折叠（新节点不计价、被替换区间也不扣价）。于是
+    // 删掉的内容价格永久留在总额里：分解面板的「对话消息」只增不减，环上的百分比
+    // 要等下一条 assistant 消息才回到正常值。
+    //
+    // 这**不是** hack：宿主的 `dsh-compaction-tool-result-pruner` 原样这么做 ——
+    // 先写一条 `compaction/prune` 影子价格，再写 replace，注释写明「so pure consumers
+    // can subtract it without per-node state」。两个投影要求计量事件**紧邻**替换，
+    // 中间不能夹任何 append，所以这里必须紧挨着写。
+    //
+    // 价格用宿主自己的估算器算，不自己编：`session.deriveEventMessage(event)` 把事件
+    // 折成消息，`ctx.tokenMeter.estimateMessage(message)` 是它的公开启发式价格。
+    // 拿不到这两样时写 0 —— 投影会按「扣 0」折叠，与改之前的行为一致，不倒退。
+    const shadowedTokenCount = shadowPriceOf(ctx, session, events, plan.shadowed)
+    if (typeof session.append !== 'function') throw new HttpError(409, 'session-not-active', 'the session is not open in DSH')
+    let landed
     try {
-      replacement = session.append(
+      // 计量事件与载体**一次批量写入**，不是两次 append。
+      //
+      // 这样做的理由只有一条：原子性。`Session.append([...])` 先把整批走一遍
+      // `planSurfaceEvent`（`surfaceManager.prepareBatch`），任何一条不合格就在写日志
+      // **之前**抛出，于是一条都不落。分开写的话，计量事件已经进了日志、载体却被拒，
+      // 留下一条永不消费的 `compaction/prune`：它的 claim 会一直挂着，下一个 replace
+      // 撞上就因为区间不匹配把宿主投影抛崩（`has no adjacent shadow price`）。
+      // 计量事件只在**能整批原子提交**的宿主上写。
+      //
+      // 老宿主（`append` 不支持批量）没有原子性：计量事件进去之后载体若被拒，就留下
+      // 一条永不消费的 `compaction/prune`，它挂着的 claim 会让下一个 replace 因为区间
+      // 不匹配抛 `has no adjacent shadow price`，投影直接崩。宁可价格照旧漂着（那是
+      // 修这个 bug 之前的行为，只是数字偏大），也不能让日志崩。**整批提交是前提，不是
+      // 优化。**
+      const atomic = supportsBatchAppend(session)
+      const members = []
+      if (atomic) {
+        members.push([
+          'compaction/prune',
+          {
+            shadowedRange: { start: plan.startSeq, end: plan.endSeq },
+            shadowedSeqs: Array.isArray(plan.shadowed) ? [...plan.shadowed] : [],
+            shadowedTokenCount,
+          },
+        ])
+      }
+      members.push([
         'user/message',
         {
           id: randomUUID(),
@@ -636,7 +765,8 @@ async function deleteTarget(ctx, sessionId, body) {
           surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },
           sourceEventSeqs: plan.shadowed,
         },
-      )
+      ])
+      landed = batchAppend(session, members)
     } catch (error) {
       // A window refused after an earlier one already landed: report it as a
       // partial batch instead of pretending nothing happened, so the client can
@@ -650,7 +780,8 @@ async function deleteTarget(ctx, sessionId, body) {
       }
       throw new HttpError(409, 'stale', `the surface refused the replacement: ${String((error && error.message) || error)}`)
     }
-    replacements.push(replacement.seq)
+    // 批量的最后一条就是载体，前面的都是它的计量事件。
+    replacements.push(landed[landed.length - 1].seq)
     for (const seq of plan.shadowed) hidden.push({ seq, mode: plan.mode })
   }
   const flush = await flushSession(ctx, session)

@@ -20,6 +20,9 @@ import { loadDshModule } from '../tools/dsh-modules.mjs'
 import { apply } from '../src/index.js'
 
 const { Session, SessionId, SESSION_FORMAT_VERSION } = await loadDshModule('@deepseek-ai/dsh-session')
+// `loadDshModule` resolves package roots, not subpaths, so this one is a direct
+// relative import against the installed package.
+const { foldSurfaceProjection } = await import('../node_modules/@deepseek-ai/dsh-token-meter/lib/types/surface-projection.js')
 const { sessionFormatCatalog } = await loadDshModule('@deepseek-ai/dsh-session-format-catalog')
 
 const text = (value) => ({ type: 'text', text: value })
@@ -203,9 +206,12 @@ test('a whole-turn delete is one range replace and passes the real validator', a
   const shadowed = response.payload.hidden.map((item) => item.seq)
   assert.deepEqual(shadowed, before.slice(2, 5), "the window is exactly turn B's surface nodes")
 
-  // Exactly one event lands: no turn border, no copy of C or D.
+  // The shadow price is written only when the host can commit a batch atomically
+  // (0.2.2+). On this test host (0.2.1) the delete stays a single append, which is
+  // exactly the pre-fix behaviour - the price drifts, nothing breaks.
   const events = session.snapshotEvents()
-  assert.equal(events.length, seqBefore + 1, 'one append and nothing else')
+  const metered = /appendEvents/.test(String(session.append))
+  assert.equal(events.length, seqBefore + (metered ? 2 : 1), metered ? 'the shadow price plus the carrier' : 'one append and nothing else')
   assert.equal(events.filter((event) => event.type === 'turn/start').length, 4, 'no replayed turn is opened')
   const carrier = events[response.payload.replacementSeq]
   assert.equal(carrier.type, 'user/message')
@@ -255,9 +261,20 @@ test('a multi-select batch lands one replace per window and still passes the rea
   assert.equal(response.payload.replacementSeq, second)
 
   const events = session.snapshotEvents()
-  assert.equal(events.length, seqBefore + 2, 'one append per window and nothing else')
+  const metered = /appendEvents/.test(String(session.append))
+  // A batch-capable host lands a shadow price plus its replace per window; this
+  // test host (0.2.1) cannot batch, so it stays one replace per window.
+  assert.equal(events.length, seqBefore + (metered ? 4 : 2), 'one replace per window (with a shadow price when the host can batch)')
   assert.equal(events[first].surfaceOp.op, 'replace')
   assert.equal(events[second].surfaceOp.op, 'replace')
+  if (metered) {
+    // The shadow price stands immediately before its replacement - the token meter
+    // only honours a claim armed by the event RIGHT before the range it prices.
+    const beforeFirst = events[events.findIndex((event) => event.seq === first) - 1]
+    const beforeSecond = events[events.findIndex((event) => event.seq === second) - 1]
+    assert.equal(beforeFirst.type, 'compaction/prune', 'the first replace is preceded by its shadow price')
+    assert.equal(beforeSecond.type, 'compaction/prune', 'the second replace is preceded by its shadow price')
+  }
 
   // Both windows left the surface; A and C keep their nodes untouched, and each
   // carrier stands exactly where its own window stood.
@@ -279,6 +296,45 @@ test('a multi-select batch lands one replace per window and still passes the rea
   const closed = events.filter((event) => event.type === 'turn/end').length
   plainTurn(reloaded, closed + 1, 'E', 'E1')
   coldRead(header, reloaded.snapshotEvents())
+})
+
+test('the delete leaves the token meter running total honest', async () => {
+  // The bug this pins down: `@deepseek-ai/dsh-token-meter` folds a surface replace
+  // with ZERO delta unless a `compaction/prune` (or `compaction/summary`) shadow
+  // price stands immediately before it, so the price of the deleted window stayed
+  // in the running total forever - the composer's context ring never dropped and
+  // the breakdown panel's "对话消息" only ever grew.
+  //
+  // `foldSurfaceProjection` is the platform's own fold; it is imported here rather
+  // than re-implemented so the test fails if the platform ever changes the protocol.
+  const folded = (events) => {
+    let total = 0
+    let claim
+    for (const event of events) {
+      const step = foldSurfaceProjection(claim, event)
+      total += step.deltaTokens
+      claim = step.claim
+    }
+    return total
+  }
+
+  const { session, header } = conversation()
+  const before = [...session.surface.nodes]
+  const replySeq = before.find((seq) => session.eventAt(seq)?.type === 'assistant/message')
+  assert.equal(typeof replySeq, 'number', 'the fixture has a reply to delete')
+
+  const beforeTotal = folded(session.snapshotEvents())
+  const call = routeHarness(session)
+  const res = await call({ sessionId: header.id, mode: 'reply', seq: replySeq })
+  assert.equal(res.status, 200, JSON.stringify(res.payload))
+
+  const afterTotal = folded(session.snapshotEvents())
+  const deletedPrice = foldSurfaceProjection(undefined, session.eventAt(replySeq)).deltaTokens
+  assert.ok(deletedPrice > 0, 'the deleted reply was priced')
+  assert.ok(
+    afterTotal <= beforeTotal - deletedPrice + 200,
+    `the deleted price left the total (before ${beforeTotal}, after ${afterTotal}, deleted ${deletedPrice})`,
+  )
 })
 
 test('the negative control: the platform refuses a turn number that does not follow the log', () => {

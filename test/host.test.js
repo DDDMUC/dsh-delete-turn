@@ -31,6 +31,14 @@ function buildEvents() {
 
 function harness(events, options = {}) {
   const calls = { appends: [], routes: new Map() }
+  // A delete lands TWO events per window: a `compaction/prune` shadow price and
+  // the carrier itself. Most assertions are about the carriers (the windows and
+  // their ranges), so they read `carriers` and never have to know about the
+  // metering event; `appends` keeps everything for the tests that check the
+  // order of the pair.
+  Object.defineProperty(calls, 'carriers', {
+    get: () => calls.appends.filter((entry) => entry.type === 'user/message'),
+  })
   const session = {
     surface: { nodes: foldSurface(events).nodes },
     append(type, data, intent) {
@@ -130,8 +138,8 @@ test('the delete route appends a single turn-less carrier', async () => {
   // the turns it opens itself, so the next real turn would reuse the number and
   // corrupt the log. The carrier is a turn-less user/message holding a single
   // zero-width space (empty content is gateway-rejected).
-  assert.equal(calls.appends.length, 1)
-  const [carrier] = calls.appends
+  assert.equal(calls.carriers.length, 1)
+  const [carrier] = calls.carriers
   assert.equal(carrier.type, 'user/message')
   assert.deepEqual(carrier.data.content, [{ type: 'text', text: '\u200b' }])
   assert.deepEqual(carrier.data.source, { kind: 'plugin:dsh-delete-turn', op: 'delete', turn: 1 })
@@ -195,9 +203,9 @@ test('a batch lands one carrier per window, all of them or none', async () => {
 
   assert.equal(res.statusCode, 200)
   assert.equal(payload.ok, true)
-  assert.equal(calls.appends.length, 2, 'turn 1 and turn 3 are not neighbours')
+  assert.equal(calls.carriers.length, 2, 'turn 1 and turn 3 are not neighbours')
   assert.deepEqual(
-    calls.appends.map((entry) => entry.intent.surfaceOp),
+    calls.carriers.map((entry) => entry.intent.surfaceOp),
     [
       { op: 'replace', startSeq: 3, endSeq: 3 },
       { op: 'replace', startSeq: 11, endSeq: 11 },
@@ -223,9 +231,9 @@ test('a batch of neighbouring turns is ONE range replace', async () => {
   const payload = JSON.parse(res.body)
 
   assert.equal(res.statusCode, 200)
-  assert.equal(calls.appends.length, 1, 'adjacent windows fuse into one replacement')
-  assert.deepEqual(calls.appends[0].intent.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 7 })
-  assert.deepEqual(calls.appends[0].intent.sourceEventSeqs, [3, 7])
+  assert.equal(calls.carriers.length, 1, 'adjacent windows fuse into one replacement')
+  assert.deepEqual(calls.carriers[0].intent.surfaceOp, { op: 'replace', startSeq: 3, endSeq: 7 })
+  assert.deepEqual(calls.carriers[0].intent.sourceEventSeqs, [3, 7])
   assert.deepEqual(payload.hidden, [
     { seq: 3, mode: 'batch' },
     { seq: 7, mode: 'batch' },
@@ -242,7 +250,7 @@ test('an empty batch is refused before anything is appended', async () => {
   await route.handler(fakeReq({ sessionId: SESSION_ID, targets: [] }), res)
   assert.equal(res.statusCode, 400)
   assert.equal(JSON.parse(res.body).code, 'invalid')
-  assert.equal(calls.appends.length, 0)
+  assert.equal(calls.carriers.length, 0)
 })
 
 function fakeGet(url) {
@@ -340,6 +348,9 @@ function turnEvents() {
 // A session whose log grows with every append (the real one's seq contract).
 function turnHarness(events, options = {}) {
   const calls = { appends: [], routes: new Map() }
+  Object.defineProperty(calls, 'carriers', {
+    get: () => calls.appends.filter((entry) => entry.type === 'user/message'),
+  })
   const log = [...events]
   const session = {
     get seq() {
@@ -402,17 +413,20 @@ test('the turn route lands one carrier and leaves the later turns in place', asy
   ])
 
   // Exactly one write: the turn-less carrier. No turn border, no copy of C or D.
-  assert.equal(harness.calls.appends.length, 1)
-  const [carrier] = harness.calls.appends
+  assert.equal(harness.calls.carriers.length, 1)
+  const [carrier] = harness.calls.carriers
   assert.equal(carrier.type, 'user/message')
   assert.equal(carrier.data.turn, undefined, 'the carrier never opens a turn')
   assert.deepEqual(carrier.data.source, { kind: 'plugin:dsh-delete-turn', op: 'delete', turn: 2, deletedTurn: 2, deleteIndex: 1 })
   assert.deepEqual(carrier.intent.surfaceOp, { op: 'replace', startSeq: 8, endSeq: 10 })
   assert.deepEqual(carrier.intent.sourceEventSeqs, [8, 9, 10])
-  assert.equal(payload.replacementSeq, 25)
+  // The shadow price is only written when the host can commit a batch atomically.
+  // This stand-in cannot, so exactly one event lands: the carrier.
+  const carrierSeq = payload.replacementSeq
+  assert.equal(carrierSeq, 25)
 
   // The folded surface after landing: A, the carrier, then C and D untouched.
-  assert.deepEqual(foldSurface(harness.log).nodes, [2, 3, 25, 15, 16, 21, 22])
+  assert.deepEqual(foldSurface(harness.log).nodes, [2, 3, carrierSeq, 15, 16, 21, 22])
 })
 
 test('the turn route refuses a busy session, an unknown mode and the head turn', async () => {
@@ -464,7 +478,7 @@ test('a running turn is stopped first, then the delete lands', async () => {
     assert.deepEqual(cancelled, [SESSION_ID], 'the stop goes out under the session id spelled as it arrived')
     // Exactly one write from the plugin: the carrier. The stop itself appended
     // nothing - the loop closed its turn.
-    assert.equal(harness.calls.appends.length, 1)
+    assert.equal(harness.calls.carriers.length, 1)
     assert.equal(harness.calls.appends[0].intent.surfaceOp.op, 'replace')
   } finally {
     configureStopWait()
@@ -567,7 +581,7 @@ test('the same window goes through once the client forces it', async () => {
   const done = await postDelete(harness, { sessionId: SESSION_ID, mode: 'turn', turn: 2, force: true })
   assert.equal(done.status, 200, JSON.stringify(done.payload))
   // The one write shadows turn B's prompt, the foreign node and turn B's reply.
-  assert.equal(harness.calls.appends.length, 1)
+  assert.equal(harness.calls.carriers.length, 1)
   assert.deepEqual(harness.calls.appends[0].intent.sourceEventSeqs, [8, 25, 10])
   assert.deepEqual(done.payload.hidden.map((item) => item.seq), [8, 25, 10])
 })

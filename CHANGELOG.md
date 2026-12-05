@@ -4,6 +4,29 @@
 
 ## 中文
 
+**0.4.0** —— 删除之后上下文水位真的下降：replace 带上影子价格。
+
+- 问题（issue #7）：删掉消息 / 一个回复步骤 / 一整轮之后，输入框旁的上下文环不下降，
+  分解面板的「对话消息」长期偏大且永不自愈。根因在宿主的 `@deepseek-ai/dsh-token-meter`：
+  它的投影（`surface-projection` / `breakdown-projection`）只把**紧跟**在
+  `compaction/summary` 或 `compaction/prune` 之后的 replace 当作有计量，其余 replace
+  一律按**零增量**折叠 —— 新节点不计价、被替换区间也不扣价，被删内容的价格永久留在
+  总额里。
+- 改法：写完 replace 之前先写一条 `compaction/prune`，用 `shadowedRange` /
+  `shadowedSeqs` / `shadowedTokenCount` 把这段区间的价格报出来。价格取自宿主自己的
+  估算器（`ctx.tokenMeter.estimateMessage(session.deriveEventMessage(event))`），不自己编。
+  这不是绕路：宿主的 `dsh-compaction-tool-result-pruner` 原样这么做，注释写明是给纯
+  消费者用的。
+- **计量事件与载体一次批量提交**（`Session.append([...])`）。宿主会先把整批过一遍
+  `surfaceManager.prepareBatch`，任何一条不合格都在写日志**之前**抛出，一条都不落。
+  分开写会出事：计量事件进了日志、载体却被拒，留下的 `compaction/prune` 挂着一条
+  永不消费的 claim，下一个 replace 撞上就因为区间不匹配把宿主投影抛崩。
+- 只在**支持批量提交**的宿主（`append` 认数组，0.2.2 起）上写计量事件。老宿主退回
+  只写载体：价格照旧偏大（就是修这个 bug 之前的行为），但绝不崩。
+
+实测（宿主自己的 `foldSurfaceProjection`）：删除前总额 1017 → 删除后 21；不写影子
+价格时是 1017 → 1017（一分不扣，正是 issue 报的现象）。106 pass / 0 fail。
+
 **0.3.3** —— 调度器的排队标志改用布尔值，同步 rAF 下不再卡死。
 
 - 问题：`PassScheduler.schedule()` 把 `requestAnimationFrame` 的**返回值**当作「已有一趟排队」的标志，守卫写的是 `!== null`。当环境里的 rAF **同步执行**回调时（测试桩、polyfill、跳过动画的路径），回调先跑完把标志清成 `null`，rAF 随后才返回 `undefined` —— 于是标志变成 `undefined`，`undefined !== null` 成立，此后每一趟都被守卫拦下，这一整个会话再也不会有 pass。
@@ -56,8 +79,8 @@
 
 - 修改记录：`applyDom` 会往它自己监听的 `document.body` 子树里写注入宿主，
   重新插入宿主本身就是一个 childList 变更，于是每次 pass 都会把下一次 pass
-  排上队，循环自持。实测（176 步、会话空闲）：单核 100% 连续 20 秒、166 个
-  >50ms 任务、每秒约 320 次宿主移动与 200 次样式重算、帧率 62 → 11；最小化
+  排上队，循环自持。实测（会话空闲时）：单核长期跑满、连续几十秒不停、出现大批
+  超过 50ms 的长任务，每秒数百次宿主移动与样式重算、帧率跌到个位数；最小化
   窗口后降到 5%，是"帧驱动"而非"定时器驱动"的指纹。
 - 现在一批 MutationRecord 如果只提到本插件自己注入的节点，就不再排下一次
   pass；提到宿主画的节点（新行、被重渲染的行）仍然照常唤醒。带 `dshdt-` 类
