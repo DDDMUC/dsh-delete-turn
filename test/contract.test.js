@@ -20,9 +20,19 @@ import { loadDshModule } from '../tools/dsh-modules.mjs'
 import { apply } from '../src/index.js'
 
 const { Session, SessionId, SESSION_FORMAT_VERSION } = await loadDshModule('@deepseek-ai/dsh-session')
-// `loadDshModule` resolves package roots, not subpaths, so this one is a direct
-// relative import against the installed package.
-const { foldSurfaceProjection } = await import('../node_modules/@deepseek-ai/dsh-token-meter/lib/types/surface-projection.js')
+// `foldSurfaceProjection` is not on the package's public exports map, so it is
+// reached through the package itself: resolve its `package.json` (that IS exported),
+// then join the internal path. Hard-coding `../node_modules/...` would break on
+// anybody else's install layout.
+const { foldSurfaceProjection } = await (async () => {
+  const { createRequire } = await import('node:module')
+  const { pathToFileURL } = await import('node:url')
+  const path = await import('node:path')
+  const require = createRequire(import.meta.url)
+  const manifest = require.resolve('@deepseek-ai/dsh-token-meter/package.json')
+  const internal = path.join(path.dirname(manifest), 'lib', 'types', 'surface-projection.js')
+  return import(pathToFileURL(internal).href)
+})()
 const { sessionFormatCatalog } = await loadDshModule('@deepseek-ai/dsh-session-format-catalog')
 
 const text = (value) => ({ type: 'text', text: value })
