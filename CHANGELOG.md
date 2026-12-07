@@ -4,6 +4,25 @@
 
 ## 中文
 
+**0.4.1** —— `clear()` 真的取消已排队的帧。
+
+- 问题（issue #8）：`clear()` 只把 `frameHandle` 置空，从不取消已经排队的
+  `requestAnimationFrame` / `setTimeout`。构造函数里那句注释写着「`frameHandle`
+  exists solely so a later cancel could find the callback」—— 意图在，实现没做。
+- 危害比「多渲染一帧」更深：`clear()` 跑在浮层卸载时（切换会话、关闭会话）。那一刻
+  队列里可能还压着一帧，而 `clear()` 已经把 refs 清空、把 `pending` 复位。于是新会话
+  的 `setInputs` 又排一帧——**队列里两个回调，却只剩一个 handle**，谁先触发谁把 handle
+  清掉，另一个就再也取消不掉了。
+- 改法：`schedule()` 记下句柄的**种类**（`requestAnimationFrame` 还是 `setTimeout`），
+  `clear()` 按种类调对应的取消函数。拿 rAF 的句柄去 `clearTimeout`（或反过来）是静默
+  无效操作，所以种类必须存下来——句柄本身在浏览器里一个是整数、一个是 timer 对象，
+  在 Node 里又都是整数，看不出来。
+- 顺带说明：issue 里「会把旧状态再渲染回去」不会发生 —— refs 已经清空，`run()` 第一行
+  就返回。真正的问题是队列与 handle 失去对应关系。
+
+两条回归测试：排队中卸载必须走取消（并验证去掉取消动作后测试会红）；无 rAF 环境下
+必须用 `clearTimeout` 而不是 `cancelAnimationFrame`。108 pass / 0 fail。
+
 **0.4.0** —— 删除之后上下文水位真的下降：replace 带上影子价格。
 
 - 问题（issue #7）：删掉消息 / 一个回复步骤 / 一整轮之后，输入框旁的上下文环不下降，

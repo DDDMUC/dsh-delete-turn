@@ -1742,6 +1742,11 @@ window.__ModuleLoader__.load({
         // already queued?" signal.
         this.pending = false
         this.frameHandle = undefined
+        // Which family the pending handle came from, so `cancel()` knows which
+        // canceller to call. `requestAnimationFrame` returns an integer and
+        // `setTimeout` returns a timer object in the browser and an integer in
+        // Node, so the handle itself cannot tell us.
+        this.frameKind = undefined
         this.forced = false
         this.domVersion = 0
         this.lastDomVersion = -1
@@ -1770,12 +1775,19 @@ window.__ModuleLoader__.load({
         const run = () => {
           this.pending = false
           this.frameHandle = undefined
+          this.frameKind = undefined
           this.run()
         }
         // A synchronous rAF runs `run` before returning, which clears `pending`
         // again - so the flag is already correct either way, and a later
         // schedule is not swallowed.
-        this.frameHandle = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : window.setTimeout(run, 16)
+        if (typeof requestAnimationFrame === 'function') {
+          this.frameKind = 'frame'
+          this.frameHandle = requestAnimationFrame(run)
+        } else {
+          this.frameKind = 'timer'
+          this.frameHandle = window.setTimeout(run, 16)
+        }
       }
 
       /** A host node the observer cannot attribute to this plugin changed. */
@@ -1800,7 +1812,22 @@ window.__ModuleLoader__.load({
         applyDom(snapshot, view, controller, t)
       }
 
-      /** Drop the inputs so a pass queued for a closed session does nothing. */
+      /**
+       * Cancel a pass that is already queued, and drop the inputs behind it.
+       *
+       * Dropping the inputs alone is not enough. `clear()` runs when the overlay
+       * unmounts (a session switch, a closed transcript), and a frame queued a
+       * moment earlier is still in the platform's queue at that point: refs are
+       * cleared, so `run()` returns immediately and draws nothing - but it ALSO
+       * had `pending` reset under it, so the next session's `setInputs` schedules
+       * a second frame while the old one is still queued. From then on there are
+       * two callbacks in flight and one handle, and the one handle gets cleared
+       * by whichever fires first: the queue is no longer cancellable.
+       *
+       * Both handle families have to be cancelled through their own canceller -
+       * handing a `setTimeout` id to `cancelAnimationFrame` (or the reverse) is a
+       * silent no-op.
+       */
       clear() {
         this.refs.snapshot = undefined
         this.refs.view = undefined
@@ -1808,7 +1835,20 @@ window.__ModuleLoader__.load({
         this.refs.t = undefined
         this.pending = false
         this.forced = false
+        const handle = this.frameHandle
+        const kind = this.frameKind
         this.frameHandle = undefined
+        this.frameKind = undefined
+        if (handle === undefined) return
+        try {
+          if (kind === 'frame') {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(handle)
+          } else if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+            window.clearTimeout(handle)
+          }
+        } catch {
+          // A canceller that throws must not take the unmount down with it.
+        }
       }
     }
 

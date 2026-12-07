@@ -288,7 +288,7 @@ function createEnv(options = {}) {
   // that is what a re-apply over a live page looks like (new factory, new
   // module-level WeakMaps, same DOM).
   const document = options.document || new StubDocument()
-  const state = { loaded: null, fetchCalls: [], rafQueue: [], timers: [], observers: [], cleanups: [] }
+  const state = { loaded: null, fetchCalls: [], rafQueue: [], timers: [], observers: [], cleanups: [], cancelledFrames: [], clearedTimers: [] }
   const payload = options.payload || DEFAULT_PAYLOAD
   // `deleteResponses` scripts the /delete route call by call, so a test can make
   // the first attempt report the forced-confirmation code and the retry succeed.
@@ -321,7 +321,7 @@ function createEnv(options = {}) {
   const window = {
     __ModuleLoader__: { load: (spec) => { state.loaded = spec } },
     setTimeout: (fn, ms) => { state.timers.push({ fn, ms }); return state.timers.length },
-    clearTimeout: () => {},
+    clearTimeout: (handle) => { state.clearedTimers.push(handle) },
   }
   // `syncFrames` models an environment whose requestAnimationFrame runs the
   // callback BEFORE returning (a stub, a polyfill, a reduced-motion path) and
@@ -333,6 +333,13 @@ function createEnv(options = {}) {
     }
     state.rafQueue.push(fn)
     return state.rafQueue.length
+  }
+  // The real platform cancels a queued frame by its handle. A no-op here would
+  // let the scheduler look like it cancelled while the callback still fired,
+  // which is exactly the bug this pair exists to catch.
+  const cancelAnimationFrame = (handle) => {
+    state.cancelledFrames.push(handle)
+    if (typeof handle === 'number') state.rafQueue[handle - 1] = undefined
   }
   const react = {
     useEffect(effect) {
@@ -359,10 +366,23 @@ function createEnv(options = {}) {
     'HTMLElement',
     'fetch',
     'requestAnimationFrame',
+    'cancelAnimationFrame',
     'console',
     SOURCE,
   )
-  factory(window, document, MutationObserverStub, StubElement, fetchStub, requestAnimationFrame, console)
+  // `frameless` models an environment with no animation frame at all (the
+  // scheduler then falls back to setTimeout, and its handle has to be cancelled
+  // with clearTimeout instead).
+  factory(
+    window,
+    document,
+    MutationObserverStub,
+    StubElement,
+    fetchStub,
+    options.frameless === true ? undefined : requestAnimationFrame,
+    options.frameless === true ? undefined : cancelAnimationFrame,
+    console,
+  )
   const spec = state.loaded
   assert.ok(spec, 'the bundle must register itself with window.__ModuleLoader__')
 
@@ -420,8 +440,11 @@ function createEnv(options = {}) {
     },
     /** Run whatever the next frame would run, without delivering a batch. */
     flushFrames() {
-      for (const fn of state.rafQueue.splice(0)) fn()
+      for (const fn of state.rafQueue.splice(0)) if (typeof fn === 'function') fn()
     },
+    cancelledFrames() { return state.cancelledFrames },
+    clearedTimers() { return state.clearedTimers },
+    frames() { return state.rafQueue.filter((fn) => typeof fn === 'function').length },
     fireTimers() {
       for (const timer of state.timers.splice(0)) timer.fn()
     },
@@ -485,7 +508,10 @@ function mountOverlay(options = {}) {
     // The pass is coalesced to the next frame now, so a render hands the
     // scheduler its inputs and the frame that follows runs it. Flushing here is
     // what the browser would do before the next paint.
-    for (const fn of env.state.rafQueue.splice(0)) fn()
+    //
+    // `holdFrames` leaves the queued frame where it is, so a test can unmount
+    // with a pass still in flight - the state `clear()` has to cancel.
+    if (options.holdFrames !== true) for (const fn of env.state.rafQueue.splice(0)) fn()
     return tree
   }
   return { env, controller: injected.controller, render, spec: entry.spec }
@@ -1639,6 +1665,47 @@ test('a frame callback delivered before requestAnimationFrame returns does not w
     env.flushFrames()
   }
   assert.equal(passes.count, 3, 'every round still reaches applyDom: ' + passes.count)
+})
+
+test('clear() cancels the frame it queued instead of abandoning it', async () => {
+  // `clear()` runs when the overlay unmounts (a session switch, a closed
+  // transcript). A frame queued a moment earlier is still in the platform's
+  // queue at that point. Dropping the refs makes `run()` return immediately -
+  // but the queue keeps a callback whose `pending` flag was reset under it, so
+  // the next session schedules a SECOND frame while the first is still queued.
+  // Two callbacks, one handle: whichever fires first clears the handle, and the
+  // other can never be cancelled.
+  const { env, render } = mountOverlay({ holdFrames: true })
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  assert.equal(env.frames(), 1, 'a pass is in flight')
+  assert.equal(env.cancelledFrames().length, 0, 'nothing was cancelled while mounted')
+
+  // Unmount while a pass is queued.
+  for (const cleanup of env.state.cleanups.splice(0)) cleanup()
+  assert.equal(env.cancelledFrames().length, 1, 'the queued frame was cancelled through its own canceller')
+  assert.equal(env.frames(), 0, 'and the queue no longer holds it')
+
+  // Nothing runs after the unmount.
+  env.flushFrames()
+  const passes = countPasses(env.document)
+  assert.equal(passes.count, 0, 'a cleared scheduler draws nothing')
+})
+
+test('a scheduler cleared with a timer handle cancels a timer, not a frame', async () => {
+  // In an environment without requestAnimationFrame the scheduler falls back to
+  // setTimeout. Handing that id to cancelAnimationFrame is a silent no-op, so
+  // the canceller has to follow the handle that was actually used.
+  const { env, render } = mountOverlay({ frameless: true, holdFrames: true })
+  const row = env.addRow({ key: 'k1', turn: 1 })
+  render(env.snapshotFor(row))
+  for (const cleanup of env.state.cleanups.splice(0)) cleanup()
+  // The unmount cancels the scheduler's fallback timer through `clearTimeout`.
+  // (The safety tick is cancelled the same way, so the count is >= 1 rather than
+  // exactly 1: what matters is which CANCELLER was used, not how many timers
+  // there were.)
+  assert.ok(env.clearedTimers().length >= 1, 'the timer was cancelled through clearTimeout')
+  assert.equal(env.cancelledFrames().length, 0, 'and no frame canceller was involved')
 })
 
 test('a burst of host changes collapses into one pass per frame', async () => {
