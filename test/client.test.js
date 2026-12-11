@@ -119,6 +119,11 @@ function matchesSelector(element, compounds) {
 
 // --- tiny DOM stub ----------------------------------------------------------
 
+// Every attribute write goes through `setAttribute`, exactly like the real
+// platform (where a write is what produces a MutationRecord and invalidates
+// style). Counting them here is how a test proves a pass left the DOM alone.
+const writeCounter = { attributes: 0, reset() { this.attributes = 0 } }
+
 class StubElement {
   constructor(tagName, ownerDocument) {
     this.tagName = String(tagName).toUpperCase()
@@ -185,6 +190,7 @@ class StubElement {
   }
 
   setAttribute(name, value) {
+    writeCounter.attributes += 1
     this.attrs.set(String(name).toLowerCase(), String(value))
   }
 
@@ -442,6 +448,7 @@ function createEnv(options = {}) {
     flushFrames() {
       for (const fn of state.rafQueue.splice(0)) if (typeof fn === 'function') fn()
     },
+    writeCounter() { return writeCounter },
     cancelledFrames() { return state.cancelledFrames },
     clearedTimers() { return state.clearedTimers },
     frames() { return state.rafQueue.filter((fn) => typeof fn === 'function').length },
@@ -1665,6 +1672,34 @@ test('a frame callback delivered before requestAnimationFrame returns does not w
     env.flushFrames()
   }
   assert.equal(passes.count, 3, 'every round still reaches applyDom: ' + passes.count)
+})
+
+test('a backstop pass over an idle transcript writes nothing at all', async () => {
+  // The 2 s backstop re-runs a pass even when nothing changed. Every write in
+  // `injectRowAction` used to be unconditional, so a pass over an idle
+  // transcript still emitted one attribute mutation per row per field: the
+  // plugin's own background load, scaling with transcript length. Reported
+  // symptom: an idle session pinned a core on desktop and heated phones.
+  //
+  // The contract this pins is blunt: a pass that has nothing to change must
+  // produce ZERO attribute writes, not "fewer".
+  const { env, render } = mountOverlay()
+  const rows = []
+  for (let turn = 1; turn <= 12; turn += 1) rows.push(env.addRow({ key: 'k' + turn, turn, actions: true }))
+  render(env.snapshotFor(rows))
+  env.flushFrames()
+  assert.ok(env.writeCounter().attributes > 0, 'the first pass does write (it creates the hosts)')
+
+  // The backstop path: a FORCED pass, which is what the 15 s tick schedules.
+  // `render()` alone would not reach applyDom here - the gate sees an unchanged
+  // signature and returns, so a test built on it would prove nothing.
+  //
+  // The observer treats an empty batch as "run a pass regardless", which is the
+  // same entry point the tick uses.
+  env.writeCounter().reset()
+  env.deliver([])
+  env.flushFrames()
+  assert.ok(env.writeCounter().attributes === 0, 'a forced pass over an idle transcript must not touch the DOM at all (wrote ' + env.writeCounter().attributes + ')')
 })
 
 test('clear() cancels the frame it queued instead of abandoning it', async () => {

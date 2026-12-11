@@ -42,7 +42,13 @@ window.__ModuleLoader__.load({
     // collapsed by CSS, a host swept by a reload racing this instance. One cheap
     // pass per interval keeps the page self-healing without letting the cost
     // follow any event rate.
-    const PASS_SAFETY_INTERVAL_MS = 2000
+    // Self-healing backstop: re-run a pass even when no mutation woke us, for the
+    // host change our observer cannot see. 2 s (0.5 Hz) was unnecessarily eager
+    // for that: with the writes below now guarded, a tick that finds nothing to
+    // change still walks every row and forces layout, so the interval is the
+    // background cost. 15 s keeps the safety net without paying for it 30x a
+    // minute.
+    const PASS_SAFETY_INTERVAL_MS = 15000
 
     // --- preferences ----------------------------------------------------------
     //
@@ -1262,8 +1268,18 @@ window.__ModuleLoader__.load({
         rowActions.set(row, entry)
       }
       const { host, button, turn, check } = entry
-      if (badgeOnly) host.dataset.dshdtBadgeOnly = '1'
-      else delete host.dataset.dshdtBadgeOnly
+      // Every write below is guarded by "only if the value actually changes".
+      // A pass runs on every host mutation AND on the 2 s backstop, so an
+      // unconditional write here becomes a constant background load that scales
+      // with the transcript: setting `aria-pressed` to the value it already has
+      // still produces a mutation record and still invalidates style (measured:
+      // `classList.add` of an EXISTING token writes the attribute, and
+      // `setAttribute` with an identical value does too).
+      if (badgeOnly) {
+        if (host.dataset.dshdtBadgeOnly !== '1') host.dataset.dshdtBadgeOnly = '1'
+      } else if (host.dataset.dshdtBadgeOnly !== undefined) {
+        delete host.dataset.dshdtBadgeOnly
+      }
       if (button.getAttribute('aria-label') !== label) {
         button.setAttribute('aria-label', label)
         button.setAttribute('title', label)
@@ -1301,24 +1317,28 @@ window.__ModuleLoader__.load({
         const selecting = view.selecting === true
         const selected = selecting && key !== '' && view.selected.has(key)
         if (selecting) {
-          row.dataset.dshdtSelect = '1'
-          row.classList.add('dshdt-select-on')
+          if (row.dataset.dshdtSelect !== '1') row.dataset.dshdtSelect = '1'
+          if (!row.classList.contains('dshdt-select-on')) row.classList.add('dshdt-select-on')
           // Physically move the node onto the row for the duration of the
           // mode; the same element and handler go back to the host after.
           if (check.parentElement !== row) row.appendChild(check)
         } else {
-          delete row.dataset.dshdtSelect
-          row.classList.remove('dshdt-select-on')
+          if (row.dataset.dshdtSelect !== undefined) delete row.dataset.dshdtSelect
+          if (row.classList.contains('dshdt-select-on')) row.classList.remove('dshdt-select-on')
           if (check.parentElement !== host) host.appendChild(check)
         }
-        if (selected) row.classList.add('dshdt-checked')
-        else row.classList.remove('dshdt-checked')
+        if (selected) {
+          if (!row.classList.contains('dshdt-checked')) row.classList.add('dshdt-checked')
+        } else if (row.classList.contains('dshdt-checked')) {
+          row.classList.remove('dshdt-checked')
+        }
         const checkLabel = selected ? t('action.tooltip.selected') : t('action.tooltip.select')
         if (check.getAttribute('aria-label') !== checkLabel) {
           check.setAttribute('aria-label', checkLabel)
           check.setAttribute('title', checkLabel)
         }
-        check.setAttribute('aria-pressed', selected ? 'true' : 'false')
+        const pressed = selected ? 'true' : 'false'
+        if (check.getAttribute('aria-pressed') !== pressed) check.setAttribute('aria-pressed', pressed)
         check.onclick = (event) => {
           event.preventDefault()
           event.stopPropagation()
@@ -1328,24 +1348,25 @@ window.__ModuleLoader__.load({
       }
       const anchor = node.kind === 'user' || node.kind === 'steering' ? actionAnchorFor(row) : null
       if (anchor) {
-        host.classList.remove('dshdt-floating')
-        row.classList.remove('dshdt-row')
+        if (host.classList.contains('dshdt-floating')) host.classList.remove('dshdt-floating')
+        if (row.classList.contains('dshdt-row')) row.classList.remove('dshdt-row')
         // A shadow plugin that publishes a differently sized strip would leave
         // the 28px circle punched out of a 26px row of buttons; the attribute
         // lets CSS bring it down to that strip's own metrics.
-        host.dataset.dshdtAnchor = anchor.selector
+        if (host.dataset.dshdtAnchor !== anchor.selector) host.dataset.dshdtAnchor = anchor.selector
         // A pass that hid the host while the row was edited must lift that hide:
         // the row is back in a strip, so the reason it was hidden is gone.
-        host.style.display = ''
+        if (host.style.display !== '') host.style.display = ''
         if (host.parentElement !== anchor.node) anchor.node.appendChild(host)
       } else {
-        host.classList.add('dshdt-floating')
-        row.classList.add('dshdt-row')
-        delete host.dataset.dshdtAnchor
+        if (!host.classList.contains('dshdt-floating')) host.classList.add('dshdt-floating')
+        if (!row.classList.contains('dshdt-row')) row.classList.add('dshdt-row')
+        if (host.dataset.dshdtAnchor !== undefined) delete host.dataset.dshdtAnchor
         // An in-place editor owns the row corner: showing the trash there covers
         // the box the user is typing in. The observer re-runs the pass once the
         // editor closes, so hiding is enough - no extra listener is needed.
-        host.style.display = rowIsBeingEdited(row) ? 'none' : ''
+        const wanted = rowIsBeingEdited(row) ? 'none' : ''
+        if (host.style.display !== wanted) host.style.display = wanted
         if (host.parentElement !== row) row.appendChild(host)
       }
     }
