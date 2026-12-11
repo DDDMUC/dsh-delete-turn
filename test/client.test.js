@@ -1683,12 +1683,29 @@ test('a backstop pass over an idle transcript writes nothing at all', async () =
   //
   // The contract this pins is blunt: a pass that has nothing to change must
   // produce ZERO attribute writes, not "fewer".
-  const { env, render } = mountOverlay()
+  // A payload that names every row's turn as deletable: without `turnSeqs`
+  // the turn-action branch never runs, and a test built on it would silently
+  // skip the `dshdt-turn` write (which is exactly what the first version of
+  // this test did).
+  const seqs = {}
+  const turnSeqs = []
+  for (let turn = 1; turn <= 12; turn += 1) { seqs['k' + turn] = 100 + turn; turnSeqs.push(100 + turn) }
+  const { env, render } = mountOverlay({
+    payload: { ok: true, hidden: [], surface: turnSeqs, turnSeqs, replyTurns: [], edits: [], markerTurns: [], lastSeq: 100 + 12 },
+  })
   const rows = []
   for (let turn = 1; turn <= 12; turn += 1) rows.push(env.addRow({ key: 'k' + turn, turn, actions: true }))
-  render(env.snapshotFor(rows))
+  render(env.snapshotFor(rows, seqs))
+  env.flushFrames()
+  // The controller's /state load is async; without letting it settle the view's
+  // `turnSeqs` is still empty and the turn-action branch never runs.
+  await env.settle()
+  render(env.snapshotFor(rows, seqs))
   env.flushFrames()
   assert.ok(env.writeCounter().attributes > 0, 'the first pass does write (it creates the hosts)')
+  // The fixture has to actually reach the turn-action branch, or this test
+  // silently proves nothing about `dshdt-turn`.
+  assert.equal(rows[0].attrs.get('data-dshdt-turn'), '1', 'the fixture exercises the turn-action branch')
 
   // The backstop path: a FORCED pass, which is what the 15 s tick schedules.
   // `render()` alone would not reach applyDom here - the gate sees an unchanged

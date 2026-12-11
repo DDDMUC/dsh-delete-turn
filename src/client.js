@@ -1598,10 +1598,20 @@ window.__ModuleLoader__.load({
           removeRowAction(row)
           debugSkip(key, row, hidden ? 'hidden' : target === null ? 'no-target' : !covered ? 'not-covered' : 'not-deletable')
         }
-        if (deletable && target !== null && turnTarget !== null) row.dataset.dshdtTurn = '1'
-        else delete row.dataset.dshdtTurn
-        if (!hidden && covered && !rowDeletable(node, seqs, view)) row.dataset.dshdtNoTarget = '1'
-        else delete row.dataset.dshdtNoTarget
+        // Same compare-before-write rule as `injectRowAction`: these two flags
+        // sit on the row rather than the host, and a pass that finds them
+        // already set must not touch the attribute. (Measured as the LAST
+        // remaining source of idle mutations: 130 rows x 1 write per pass.)
+        if (deletable && target !== null && turnTarget !== null) {
+          if (row.dataset.dshdtTurn !== '1') row.dataset.dshdtTurn = '1'
+        } else if (row.dataset.dshdtTurn !== undefined) {
+          delete row.dataset.dshdtTurn
+        }
+        if (!hidden && covered && !rowDeletable(node, seqs, view)) {
+          if (row.dataset.dshdtNoTarget !== '1') row.dataset.dshdtNoTarget = '1'
+        } else if (row.dataset.dshdtNoTarget !== undefined) {
+          delete row.dataset.dshdtNoTarget
+        }
       }
       for (const think of document.querySelectorAll('[data-variant="think"]')) {
         const row = think.closest('[data-chat-flow-key]')

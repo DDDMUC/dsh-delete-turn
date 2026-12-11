@@ -12,15 +12,28 @@
   全都会产生 mutation 记录并让样式失效。130 行的会话因此每趟约 500 次属性写入。
 - 实测确认（真实 Chromium）：`classList.add(已存在)` 产生 1 条记录，`setAttribute` 同值
   也产生 1 条 —— 这跟"值没变就不写"的直觉相反，所以必须显式比较。
-- 改法：`injectRowAction` 里所有写入改成「先比较再写」
-  （`aria-pressed` / `aria-label` / `classList` 的几个标记 / `dataset` / `style.display`）。
-  DOM 最终状态完全一致，行为不变。
+- 改法：所有写入改成「先比较再写」——
+  `injectRowAction` 里的 `aria-pressed` / `aria-label` / `classList` 的几个标记 /
+  `dataset` / `style.display`，以及 applyDom 里落在**行**上的 `data-dshdt-turn` /
+  `data-dshdt-no-target`（这两处不在 `injectRowAction` 内，第一版漏了，靠真实环境测量
+  才找出来）。DOM 最终状态完全一致，行为不变。
 - 兜底间隔 `PASS_SAFETY_INTERVAL_MS` 从 2 秒改成 15 秒。这个 tick 是给"观察者看不到的宿主
-  变化"准备的自愈网，0.5 Hz 太勤了：改完之后一趟 pass 找不到要改的东西仍要走完每一行。
-- 实测（真实 Chromium，130 行）：空闲趟的属性写入 **390 → 0**；首趟写入量不变（仍是 390，
-  因为host 本来就要建）。
+  变化"准备的自愈网，0.5 Hz 太勤了。
+- **实测（真实 Chromium + 真实 DOM + 真实 client.js，130 行转录，3 轮无关变更）**：
+
+  | 写入点 | 改前 | 改后 |
+  |---|---|---|
+  | `class` @ 行 | 1170 | 0 |
+  | `aria-pressed` @ 按钮 | 390 | 0 |
+  | `class` @ 宿主 | 390 | 0 |
+  | `data-dshdt-anchor` @ 宿主 | 390 | 0 |
+  | `data-dshdt-turn` @ 行 | 390 | 0 |
+  | 合计 | **2733** | **0** |
+
+  （改后剩下的 3 条是测量脚本自己插入的噪声元素，与插件无关。）
 - 新增回归测试：一趟「无事可做」的强制 pass 必须产生 **零次** 属性写入（不是"更少"）。
-  已验证把任意一处改回无条件写，测试立刻报红。
+  测试还自检 fixture 真的走到了「删这一轮」那条分支 —— 否则它会在不覆盖
+  `data-dshdt-turn` 的情况下静默通过，这正是第一版测试的毛病。
 
 **0.4.1** —— `clear()` 真的取消已排队的帧。
 
