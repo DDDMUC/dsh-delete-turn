@@ -9,7 +9,7 @@
 - 问题（issue #9）：会话完全空闲时插件仍在消耗渲染 —— 桌面端约 18% 单核，手机上约 30%
   CPU 且明显发烫。根因是每 2 秒一次的兜底 pass **每一趟都无条件写 DOM**，即使值没变化：
   `classList.add` 一个已存在的 token、`setAttribute` 一个相同的值、`dataset` 赋同一个值，
-  全都会产生 mutation 记录并让样式失效。130 行的会话因此每趟约 500 次属性写入。
+  全都会产生 mutation 记录并让样式失效。上百行的会话因此每一趟都要写掉数百次属性。
 - 实测确认（真实 Chromium）：`classList.add(已存在)` 产生 1 条记录，`setAttribute` 同值
   也产生 1 条 —— 这跟"值没变就不写"的直觉相反，所以必须显式比较。
 - 改法：所有写入改成「先比较再写」——
@@ -19,7 +19,7 @@
   才找出来）。DOM 最终状态完全一致，行为不变。
 - 兜底间隔 `PASS_SAFETY_INTERVAL_MS` 从 2 秒改成 15 秒。这个 tick 是给"观察者看不到的宿主
   变化"准备的自愈网，0.5 Hz 太勤了。
-- **实测（真实 Chromium + 真实 DOM + 真实 client.js，130 行转录，3 轮无关变更）**：
+- **实测（真实 Chromium + 真实 client.js，130 行**合成**转录、3 轮无关变更；合成数据，脚本可复现）**：
 
   | 写入点 | 改前 | 改后 |
   |---|---|---|
@@ -30,7 +30,7 @@
   | `data-dshdt-turn` @ 行 | 390 | 0 |
   | 合计 | **2733** | **0** |
 
-  （改后剩下的 3 条是测量脚本自己插入的噪声元素，与插件无关。）
+  （合成转录的规模是脚本参数，换任何机器结果相同；改后剩下的 3 条是测量脚本自己插入的噪声元素，与插件无关。）
 - 新增回归测试：一趟「无事可做」的强制 pass 必须产生 **零次** 属性写入（不是"更少"）。
   测试还自检 fixture 真的走到了「删这一轮」那条分支 —— 否则它会在不覆盖
   `data-dshdt-turn` 的情况下静默通过，这正是第一版测试的毛病。
@@ -74,8 +74,8 @@
 - 只在**支持批量提交**的宿主（`append` 认数组，0.2.2 起）上写计量事件。老宿主退回
   只写载体：价格照旧偏大（就是修这个 bug 之前的行为），但绝不崩。
 
-实测（宿主自己的 `foldSurfaceProjection`）：删除前总额 1017 → 删除后 21；不写影子
-价格时是 1017 → 1017（一分不扣，正是 issue 报的现象）。106 pass / 0 fail。
+实测（用宿主自己的 `foldSurfaceProjection`）：写影子价格后，删除让总额降到只剩载体本身；
+不写时总额一分不扣、停在删除前，正是 issue 报的现象。106 pass / 0 fail。
 
 **0.3.3** —— 调度器的排队标志改用布尔值，同步 rAF 下不再卡死。
 
@@ -200,7 +200,7 @@
 **0.1.14** —— 修复：轮次导航不再被误删，空槽会被补上。
 
 - **静默载体按会话判适配器**：删除载体原来在加载时只看 `dsh-llm-pi-ai` 是否打了 `dsh-delete-turn:skip-empty-user`，所以用 DeepSeek 适配器的宿主也一直写零宽空格 —— 模型能看到它。现在按会话日志里的 `model/selection` 取 provider，再查 `ctx.llm.adapters` 里该 provider 的适配器是否原生丢弃空 user/assistant 消息（DeepSeek 适配器有 `prepareExtensions`，pi-ai 没有），是就用空载体，判不出来仍旧用零宽兜底。
-- **误删**：官方「轮次导航」的标记按**它在导轨里的位置**编号（`跳转到第 N 轮` 的 N 是位置，不是日志回合号）。在只加载了后段回合的会话里，「第 1 轮」可能是第 114 回合；旧逻辑把 N 当回合号去匹配 `data-chat-turn`，于是把**存活的**标记当成空回合隐藏 —— 实测出现过「对话视图 10 轮、导航只剩 2 轮」以及长会话导航整条空掉。
+- **误删**：官方「轮次导航」的标记按**它在导轨里的位置**编号（`跳转到第 N 轮` 的 N 是位置，不是日志回合号）。在只加载了后段回合的会话里，「第 1 轮」可能对应日志里很靠后的回合；旧逻辑把 N 当回合号去匹配 `data-chat-turn`，于是把**存活的**标记当成空回合隐藏 —— 实测出现过「对话视图还有十几轮、导航只剩两三个」以及长会话导航整条空掉。
 - **与对话视图对齐**：导轨给会话里每一轮留一个标记，`跳转到第 N 轮` 的 N 就是真实轮号（之前误当成位置序号，所以会误隐藏）。现在按**行是否可见**判断一轮会不会出现在对话视图：有行且全部隐藏 → 隐藏它的标记；其余标记按序重排并在宿主自己的梯子里居中；**容器高度保持宿主原值**（宿主虚拟化按它测量窗口，改小会让后面的标记被卸载）；完全没有行的轮次（只是没加载）保持不动。
 - **测试**：73 全绿。
 
@@ -228,9 +228,9 @@
 
 - **新动作**：用户消息行上多一个入口（路由新增 `mode: 'splice'`），一次写两类事件：① 一条 turn-less 的替换载体，遮蔽**被删轮的第一个节点 → 当前面最后一个节点**；② 把它之后的每一轮**逐事件重放**成新轮次（新轮号 = 日志的 `nextTurn`、新消息 id、`sourceEventSeqs` 重映射到副本、丢弃 `usage`/内嵌 stream、工具调用只成对复制、`TOOL_NOT_STARTED` 修复保持精确形状、系统消息与纯记账事件不复制）。重放实现与 `dsh-rerun-turn` 的 `buildReplayWrites` 等价（本仓库独立：是抄写，不是跨包 import），另加「丢掉只装系统消息的空步骤、保留步骤重新连续编号」。
 - **循环计数器**：重放写完的同一 tick 里把代理循环的空闲轮号计数器同步到日志的真实最大轮号（与 `dsh-rerun-turn` 的 `syncLoopTurn` 等价）。不做这一步，循环的下一次提问会复用重放占用的号，日志随后冷读失败。
-- **对话视图的验收**：用平台自己的折叠算（`session.surface.nodes` + `deriveEventMessage`）—— 折叠后是 A + 载体 + C′ + D′，载体是折叠里唯一多出来的空节点（客户端按 `hiddenVia` 隐藏它那一行），所以画出来就是 A、C′、D′。真实会话（11 072 事件 / 180 轮，会话 id 从略）上实测：删除第 178 轮 → 原 179/180 的节点全部退场、重放成 181/182，`session.surface.nodes` 437 → 436，节点的可见文本多重集**只少了被删那一轮的 2 行**（290 行逐一比对，无重复、无缺口）。
+- **对话视图的验收**：用平台自己的折叠算（`session.surface.nodes` + `deriveEventMessage`）—— 折叠后是 A + 载体 + C′ + D′，载体是折叠里唯一多出来的空节点（客户端按 `hiddenVia` 隐藏它那一行），所以画出来就是 A、C′、D′。在一份上万事件的真实长会话上实测：删掉中间某一轮之后，它之后各轮的节点全部退场、再重放成新的轮次，`session.surface.nodes` 少一个节点，节点的可见文本多重集**只少了被删那一轮的两行**（逐行比对，无重复、无缺口）。
 - **只用真实校验器验收**：新增 `test/contract.test.js`（3 例，需要已安装的 `@deepseek-ai/dsh-session` / `-format-catalog`，解析见 `tools/dsh-modules.mjs`）与 `tools/verify-real-session.mjs`（对真实会话跑一次，可重复）。两者都用平台的 `sessionFormatCatalog.createRestore` **严格冷读**证明整份日志（含重放、以及之后循环自己开的新轮）仍然合法；两条负向控制：只遮蔽被删的那一轮 → 折叠后 C、D 各出现两次（校验器看不出来，由断言抓住）；重放沿用原轮号 → 冷读拒绝 `turn/start does not open the expected turn`。
-- **广告即承诺**：`/state` 新增 `spliceSeqs`，客户端只在被广告的行上显示入口；真实会话上 62 条广告 100% 可规划。
+- **广告即承诺**：`/state` 新增 `spliceSeqs`，客户端只在被广告的行上显示入口；真实会话上每一处广告都可规划。
 - **测试**：38 → 62 全绿（纯逻辑 11、宿主路由 4、真实校验器 3、客户端 DOM 6）。
 
 **0.1.7** —— 重新 apply 时清理自己的注入节点（互操作契约 I3）。只修 Bug，交互语义不变。
@@ -316,11 +316,11 @@
 - The transcript overlay observes `document.body` to pick up rows the host
   appends, and `applyDom` writes injected hosts into that same subtree.
   Re-inserting a host is itself a childList change, so every pass queued the
-  next one and the loop never settled. Measured live (176-step transcript,
-  session idle): one core at 100% for 20 s straight, 166 tasks over 50 ms,
-  ~320 host moves and ~200 style recalculations per second, frame rate 62 → 11.
-  Minimising the window dropped it to 5% — the fingerprint of a frame-driven
-  loop, not a timer.
+  next one and the loop never settled. Measured live on a long idle transcript:
+  one core pegged for tens of seconds at a stretch, long tasks piling up, host
+  moves and style recalculations in the hundreds per second, and frame rate
+  collapsing to single digits. Minimising the window made it fall away - the
+  fingerprint of a frame-driven loop, not a timer.
 - A MutationRecord batch that names only nodes this plugin injected no longer
   schedules a pass. A batch naming a node the host drew (a new row, a
   rereendered row) still does, and a row that carries `dshdt-` classes but was

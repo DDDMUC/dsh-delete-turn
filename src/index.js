@@ -93,7 +93,7 @@ const MODES = new Set(['message', 'step', 'reply', 'turn'])
 // session append accepts `content: []` (it derives to a user message with no
 // blocks, priced at 4 tokens), but the adapter then hands the provider
 // `{ role: 'user', content: '' }` and the provider refuses the whole request.
-// Probed 2026-10-03 against the provider this repository deploys on
+// Probed against the provider this repository deploys on
 // (cline-pass -> api.cline.bot -> Vercel deepseek/deepseek-v4.1-flash):
 //
 //   { role: 'user', content: '' }                        -> HTTP 400
@@ -259,7 +259,7 @@ function eventsFromLive(session) {
 // `Session.create` replay-validates it (every event deep-frozen through
 // `snapshotSessionEvent`). For a 20 MB log that is seconds of CPU on the host
 // thread, and `/state` runs on every poll - that is what filled the host
-// (234 connections, 2.4 G RSS) on 2026-11-23. A session the host has open
+// (connections and RSS climbing for minutes) on a long session. A session the host has open
 // already carries its events in memory; `snapshotEvents()` hands back that
 // array without decoding anything, so live comes first and the expensive
 // query path is only for cold sessions.
