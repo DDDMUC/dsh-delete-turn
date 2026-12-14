@@ -400,6 +400,12 @@ function createEnv(options = {}) {
     addRow(rowOptions = {}) {
       const row = document.createElement('div')
       row.setAttribute('data-chat-flow-key', rowOptions.key || 'k1')
+      // 0.3.0-rc.1 起，过程组的行把纯 node key 放在 `data-chat-node-key` 上，
+      // 而 `data-chat-flow-key` 变成了复合 key。桩要能造出这两种形状。
+      if (rowOptions.nodeKey !== undefined) row.setAttribute('data-chat-node-key', rowOptions.nodeKey)
+      if (rowOptions.groupKey !== undefined) row.setAttribute('data-chat-group-key', rowOptions.groupKey)
+      if (rowOptions.stepProcess === true) row.setAttribute('data-step-process', 'true')
+      if (rowOptions.flowKind !== undefined) row.setAttribute('data-chat-flow-kind', rowOptions.flowKind)
       if (rowOptions.turn !== undefined) row.setAttribute('data-chat-turn', String(rowOptions.turn))
       if (rowOptions.actions === true) {
         const bar = document.createElement('div')
@@ -415,7 +421,15 @@ function createEnv(options = {}) {
     snapshotFor(rows, seqOf, nodeOf) {
       const nodes = new Map()
       for (const row of Array.isArray(rows) ? rows : [rows]) {
-        const key = row.getAttribute('data-chat-flow-key')
+        // 宿主不给「过程组外壳」生成节点：它的 key 是 group key，不是节点 key。
+        // 夹具要是给它也造一个节点，就测不出「外壳该跟着本组一起消失」这件事。
+        if (row.getAttribute('data-chat-group-key') !== null || row.getAttribute('data-step-process') !== null) continue
+        // 快照的钥匙是**节点 key**。0.3.0-rc.1 里过程行的 flow-key 已经变成
+        // `[nodeKey, part]` 的复合值，拿它当钥匙就等于在真实环境里造了一份错的快照。
+        const key = row.getAttribute('data-chat-node-key') ?? row.getAttribute('data-chat-flow-key')
+        // 复合 key（`["process", member, part]` / `[nodeKey, part]`）是包装行的，
+        // 它的锚点是里面那一项，本身不是一个节点。真实快照不会给它建条目。
+        if (key.startsWith('[')) continue
         // A row normally names the seq the log appended, but a message another
         // producer replaced is drawn from its live node - so a caller can pin
         // that seq and test the mapping in both directions.
@@ -1881,4 +1895,77 @@ test('a batch naming only our own node and text is not news', async () => {
   env.flushFrames()
 
   assert.equal(passes.count, 0, 'our own host plus text is still not news')
+})
+
+// ─── issue #10：宿主 0.3.0-rc.1 换了过程组的 DOM 契约 ───────────────────────
+
+test('被删的那一轮里，过程行（思考）跟着一起隐藏', async () => {
+    // 0.3.0-rc.1 里「思考、工具调用」这些 process 部分的行，data-chat-flow-key 是
+    // JSON.stringify([nodeKey, groupPart])，只有 data-chat-node-key 才是节点 key。
+    // 只查 flow-key 时这些行查不到快照节点，删除之后既不隐藏也没按钮 —— 留在屏幕上。
+    // 这条断言的是「必须被隐藏」，不是「有按钮或没崩」：后者随便走一条兜底路径就会过。
+    const seq = 205
+    const { env, render, controller } = mountOverlay({
+      payload: { ok: true, hidden: [{ seq, mode: 'message' }], surface: [seq], turnSeqs: [], replyTurns: [], edits: [], markerTurns: [], lastSeq: seq },
+    })
+    const row = env.addRow({
+      key: JSON.stringify(['k5', 'process']),
+      nodeKey: 'k5',
+      turn: 1,
+      flowKind: 'assistant-step',
+    })
+    const snapshot = env.snapshotFor([row], { k5: seq }, { k5: { kind: 'assistant-step', data: { seq, finalNode: { seq } } } })
+    render(snapshot)
+    env.flushFrames()
+    // `/state` 是异步的，而且测试里的 Component 只渲染一次、不会因为 store 变化
+    // 自动重渲染 —— 所以 settle 之后要再喂一遍（真实 React 会自己重渲染）。
+    await env.settle()
+    render(snapshot)
+    env.deliver([])
+    env.flushFrames()
+    assert.equal(row.dataset.dshdtHidden, '1', 'the process row of a deleted turn must be hidden')
+})
+
+test('旧版复合 key 仍然认得（["process", member, part]）', async () => {
+    // 0.2.x 的过程组用 `["process", memberKey, part]`，锚点在第 2 项。
+    // 0.3.0 起换成了 `[nodeKey, part]`。两种都要能解析，否则升级前后的会话
+    // 里总有一边的思考行删不掉。
+    const seq = 306
+    const { env, render, controller } = mountOverlay({
+      payload: { ok: true, hidden: [{ seq, mode: 'message' }], surface: [seq], turnSeqs: [], replyTurns: [], edits: [], markerTurns: [], lastSeq: seq },
+    })
+    const wrapper = env.addRow({ key: JSON.stringify(['process', 'k6', 'think']), turn: 1, flowKind: 'assistant-step' })
+    const member = env.addRow({ key: 'k6', turn: 1 })
+    const snapshot = env.snapshotFor([wrapper, member], { k6: seq }, { k6: { kind: 'assistant-step', data: { seq, finalNode: { seq } } } })
+    render(snapshot)
+    env.flushFrames()
+    await env.settle()
+    render(snapshot)
+    env.deliver([])
+    env.flushFrames()
+    assert.equal(wrapper.dataset.dshdtHidden, '1', 'the old-shape wrapper follows its hidden member')
+})
+
+test('过程组外壳在一轮没有内容行时被隐藏', async () => {
+    // 外壳（data-chat-group-key / data-step-process）自己不节点。删掉一轮的回复之后，
+    // 壳里包着的过程行都没了，壳还在屏幕上就是一条孤零零的「思考过程」横条。
+    const { env, render } = mountOverlay()
+    const seat = env.addRow({ key: 'group:g1', groupKey: 'g1', stepProcess: true, turn: 7 })
+    const other = env.addRow({ key: 'k2', turn: 2, actions: true })
+    render(env.snapshotFor([seat, other], { k2: 20 }, { k2: { kind: 'user', data: { seq: 20 } } }))
+    // 签名没变时 gate 会直接返回，所以再给一次「空批次」强制跑一趟 pass
+    // （那正是 15 秒兜底 tick 的入口）。
+    env.deliver([])
+    env.flushFrames()
+    assert.equal(seat.dataset.dshdtHidden, '1', 'a seat whose turn has no content row must collapse')
+})
+
+test('过程组外壳在有内容行的那一轮保持可见', async () => {
+    const { env, render } = mountOverlay()
+    const seat = env.addRow({ key: 'group:g2', groupKey: 'g2', stepProcess: true, turn: 3 })
+    const content = env.addRow({ key: 'k3', turn: 3 })
+    render(env.snapshotFor([seat, content], { k3: 30 }, { k3: { kind: 'user', data: { seq: 30 } } }))
+    env.deliver([])
+    env.flushFrames()
+    assert.equal(seat.dataset.dshdtHidden, undefined, 'the seat stays while its turn still has a content row')
 })

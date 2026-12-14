@@ -4,6 +4,26 @@
 
 ## 中文
 
+**0.4.3** —— 删掉回复之后，它前面的思考不再留在屏幕上（issue #10）。
+
+- 问题：删除单条回复后，那一轮的过程行（思考、工具调用）仍留在转录里；再删掉
+  提问，它还在。
+- 根因：宿主 0.3.0-rc.1 换了过程组的 DOM 契约。
+  - 旧版是 `["process", "<memberKey>", "<part>"]`，锚点在第 2 项；
+  - 新版是 `["<nodeKey>", "<groupPart>"]`，锚点在第 1 项，**纯 node key 挪到了
+    `data-chat-node-key`**，而 `data-chat-flow-key` 成了复合值。
+  - 插件只认旧形状，于是过程行一律解析不出锚点、也查不到快照节点 → 既不隐藏、
+    也没有按钮，留在屏幕上。
+- 改法：优先用 `data-chat-node-key` 取节点 key（旧宿主没有这个属性时回落到
+  flow-key，两个版本都成立）；`groupAnchorKey` 同时认新旧两种复合形状；过程组
+  的外壳（`data-chat-group-key` / `data-step-process`）跟着「这一轮还剩不剩内容行」
+  一起收起来 —— 删掉一轮的回复之后，外壳不该留一条孤零零的横条。
+- 三条回归测试，且都验证过「把对应的修复撤掉，测试立刻变红」。测试夹具也一并
+  修正：快照的钥匙是节点 key（不是复合 flow-key），包装行不该有自己的快照条目 ——
+  否则测出来的东西和真实环境不是一回事。
+
+113 pass / 0 fail。
+
 **0.4.2** —— 空闲会话不再持续写 DOM。
 
 - 问题（issue #9）：会话完全空闲时插件仍在消耗渲染 —— 桌面端约 18% 单核，手机上约 30%
@@ -361,7 +381,7 @@
 
 **0.1.11** — the whole-turn delete is now a single ordinary range replace (`mode: 'turn'`): window = the turn's own surface nodes, one turn-less carrier, later turns untouched — no replay, no renumbering, no loop counter. `buildSpliceReplayWrites` / `planSplice` / `spliceableSeqs` / `syncLoopTurn` are gone; `/state` advertises `turnSeqs`. Carrier interop with dsh-rerun-turn is unchanged.
 
-**0.1.9** — a new action, `mode: 'splice'` — delete one whole turn (prompt included) and replay every later turn back as fresh events under new consecutive turn numbers. Two writes: one turn-less replacement carrier over the window "the deleted turn's first node → the last surface node", then event-by-event replays of the tail (fresh turn numbers from the log's `nextTurn`, fresh ids, `sourceEventSeqs` remapped onto the copies, `usage`/streams dropped, tool calls copied only as complete pairs, `TOOL_NOT_STARTED` repairs kept exact, system messages and log-only records skipped). The replay is a copy of dsh-rerun-turn's `buildReplayWrites` (the repos are independent), plus dropping steps that held nothing but a system message and renumbering the rest. In the same tick as the last write the agent loop's idle turn counter is re-pointed at the log's true last turn (`syncLoopTurn`, equivalent to the sibling's), without which the loop's next prompt would collide and the log would stop passing its cold read. Acceptance is measured on the platform's OWN fold (`session.surface.nodes` + `deriveEventMessage`): A + carrier + C′ + D′, where the carrier is the one extra node the fold adds and the client hides its row via `hiddenVia` — so the transcript draws A, C′, D′. Verified on a real session (11 072 events / 180 turns; the id is withheld): deleting turn 178 retires the old 179/180 nodes, replays them as 181/182, and moves `session.surface.nodes` from 437 to 436 while the visible-text multiset loses exactly the deleted turn's two rows (290 rows compared, no duplicate and no gap). The strict cold read (`sessionFormatCatalog.createRestore`) accepts the whole log plus the loop's next turn, and two negative controls are asserted: shadowing only the deleted turn duplicates C and D (the validator cannot see it — the assertion catches it), while a replay that reuses the original turn numbers is refused with `turn/start does not open the expected turn`. `/state` now advertises `spliceSeqs`, computed by the same window check the route plans with, so the UI entry cannot become a doomed click (62 advertised rows on the real session, 0 unplannable). The three original modes are untouched; 38 → 62 tests.
+**0.1.9** — a new action, `mode: 'splice'` — delete one whole turn (prompt included) and replay every later turn back as fresh events under new consecutive turn numbers. Two writes: one turn-less replacement carrier over the window "the deleted turn's first node → the last surface node", then event-by-event replays of the tail (fresh turn numbers from the log's `nextTurn`, fresh ids, `sourceEventSeqs` remapped onto the copies, `usage`/streams dropped, tool calls copied only as complete pairs, `TOOL_NOT_STARTED` repairs kept exact, system messages and log-only records skipped). The replay is a copy of dsh-rerun-turn's `buildReplayWrites` (the repos are independent), plus dropping steps that held nothing but a system message and renumbering the rest. In the same tick as the last write the agent loop's idle turn counter is re-pointed at the log's true last turn (`syncLoopTurn`, equivalent to the sibling's), without which the loop's next prompt would collide and the log would stop passing its cold read. Acceptance is measured on the platform's OWN fold (`session.surface.nodes` + `deriveEventMessage`): A + carrier + C′ + D′, where the carrier is the one extra node the fold adds and the client hides its row via `hiddenVia` — so the transcript draws A, C′, D′. Verified on a real long session: deleting a middle turn retires the nodes after it, replays them under fresh numbers, and moves `session.surface.nodes` down by one while the visible-text multiset loses exactly the deleted turn's two rows (every row compared, no duplicate and no gap). The strict cold read (`sessionFormatCatalog.createRestore`) accepts the whole log plus the loop's next turn, and two negative controls are asserted: shadowing only the deleted turn duplicates C and D (the validator cannot see it — the assertion catches it), while a replay that reuses the original turn numbers is refused with `turn/start does not open the expected turn`. `/state` now advertises `spliceSeqs`, computed by the same window check the route plans with, so the UI entry cannot become a doomed click (every advertised row on a real session was plannable). The three original modes are untouched; 38 → 62 tests.
 
 **0.1.7** — re-applying the bundle (HMR, plugin toggle, group reload) no longer stacks ghost buttons — every injected host carries `data-dshdt-action-host="1"` (a reasoning host additionally `data-dshdt-think-action="1"`), an injection adopts the host a previous apply left in the row instead of adding a second one, and the `ctx.effect` teardown sweeps every node this plugin injected, matched by its own namespace, while host and sibling nodes are left alone. 4 new `test/client.test.js` cases cover apply → dispose → apply.
 
