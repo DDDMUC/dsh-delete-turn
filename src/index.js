@@ -55,7 +55,21 @@ const ROUTE_PREFIX = '/dsh-delete-turn'
 // that could leave a path or a URL: `/`, `\`, `..` (the first character must be
 // alphanumeric, so a leading dot is already out), whitespace and control
 // characters.
-const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+// A session id is whatever the host's `SessionId` says it is — and that type is an
+// **unvalidated branded string**. The persistence layer is the one that makes it
+// path-safe (`encodeSegment` in dsh-session-persistence-jsonl escapes anything
+// outside `[A-Za-z0-9._-]`, plus `.` and `..`), so this guard must mirror that
+// charset and nothing stricter.
+//
+// The old cap was 128 characters, with no basis: it is not a host rule and it is
+// not a filesystem rule. Ids like `dpr-<base64url payload>-1` from
+// @ggboy123/dsh-paper-reader run 150–250 chars, so every delete in such a
+// workspace answered 400 "invalid session id" (issue #12).
+//
+// 254 is the real ceiling: `encodeSegment` leaves these characters as-is (no
+// expansion), and 255 is the per-component limit on NTFS / APFS / ext4 — 254
+// keeps one character of headroom.
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$/
 
 // Stopping a running turn before the delete: the controller acknowledges the
 // cancel at once, but the loop still has to unwind - the provider stream is

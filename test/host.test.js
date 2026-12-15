@@ -585,3 +585,59 @@ test('the same window goes through once the client forces it', async () => {
   assert.deepEqual(harness.calls.appends[0].intent.sourceEventSeqs, [8, 25, 10])
   assert.deepEqual(done.payload.hidden.map((item) => item.seq), [8, 25, 10])
 })
+
+// --- session ids -------------------------------------------------------------
+// issue #12: ids from @ggboy123/dsh-paper-reader are `dpr-<base64url>-1` and run
+// 150-250 chars. The host's SessionId is an *unvalidated branded string*, and
+// the persistence layer is what makes it path-safe (`encodeSegment`), so a
+// length cap here has no basis — the old 128 rejected every delete in such a
+// workspace.
+
+/** Drive one route with a request body and return the parsed response. */
+async function callRoute(ctx, calls, path, body, method = 'POST') {
+  apply(ctx)
+  const route = calls.routes.get(path)
+  assert.ok(route, `the ${path} route must be registered`)
+  const req = fakeReq(body)
+  req.method = method
+  req.url = path
+  const res = fakeRes()
+  await route.handler(req, res)
+  return { status: res.statusCode, body: JSON.parse(res.body) }
+}
+
+test('paper-reader style long session ids are accepted', async () => {
+  // The reporter's workspace holds ids of 161 and 242 chars; 169 here matches
+  // that shape (prefix + base64url payload + index) and is past the old cap.
+  const longId = `dpr-${Buffer.from('paper-' + 'x'.repeat(116)).toString('base64url')}-1`
+  assert.ok(longId.length > 128, `fixture must exceed the old cap, got ${longId.length}`)
+  const { ctx, calls } = harness(buildEvents())
+  const res = await callRoute(ctx, calls, '/dsh-delete-turn/delete', { sessionId: longId, mode: 'message', seq: 3 })
+  assert.notEqual(res.body.code, 'invalid', `long id must not be refused as invalid: ${JSON.stringify(res.body)}`)
+})
+
+test('a 254-character session id is accepted (filesystem ceiling)', async () => {
+  const id = 'a'.repeat(254)
+  const { ctx, calls } = harness(buildEvents())
+  const res = await callRoute(ctx, calls, '/dsh-delete-turn/delete', { sessionId: id, mode: 'message', seq: 3 })
+  assert.notEqual(res.body.code, 'invalid', '254 is the physical ceiling, not an error')
+})
+
+test('a 255-character session id is refused', async () => {
+  // 255 is the per-component limit on NTFS / APFS / ext4, and encodeSegment
+  // leaves this charset untouched, so a 255-char id would overflow it.
+  const id = 'a'.repeat(255)
+  const { ctx, calls } = harness(buildEvents())
+  const res = await callRoute(ctx, calls, '/dsh-delete-turn/delete', { sessionId: id, mode: 'message', seq: 3 })
+  assert.equal(res.status, 400)
+  assert.equal(res.body.code, 'invalid')
+})
+
+test('path-unsafe session ids are still refused', async () => {
+  for (const id of ['a/b', '..', '../etc', 'a b']) {
+    const { ctx, calls } = harness(buildEvents())
+    const res = await callRoute(ctx, calls, '/dsh-delete-turn/delete', { sessionId: id, mode: 'message', seq: 3 })
+    assert.equal(res.status, 400, `must refuse ${JSON.stringify(id)}: ${JSON.stringify(res.body)}`)
+    assert.equal(res.body.code, 'invalid', `must refuse ${JSON.stringify(id)}`)
+  }
+})
