@@ -4,6 +4,27 @@
 
 ## 中文
 
+**0.4.5** —— 用户消息的删除入口改走宿主 0.3.0 的官方槽 `conversation.chat.user-actions`（issue #3）。
+
+- 0.3.0-rc.1 起，宿主给「开启一轮的用户消息」提供了
+  `conversation.chat.user-actions` 槽（list，scope session，ownerProps
+  `{ messageId }`），渲染在宿主自己的操作栏里（复制按钮后）。在此之前，用户消息的
+  删除按钮靠 DOM 注入去找 `[class*="_actions"]` 之类的落点 —— 别的插件 shadow 了
+  user 行（`dsh-plugin-message-edit` 就是）时选择器匹配不上，按钮就悬浮到行右上角
+  （issue #3 的成因）。
+- 现在注册该槽：`view.ids`（messageId → seq）里查得到、且 `view.surface` 包含它
+  的消息，渲染「删除这条消息」与「删除这一轮」两个按钮；目标直接用
+  `{ mode, messageId }` —— 服务端 `resolveTargetSeq` 本来就按 messageId 解析。
+  `turnSeqs` 里没有这个 seq 时只渲染「删除这条消息」（与 DOM 路径同一条门）。
+- 槽存在时，DOM 注入的用户行只保留多选框（badge-only），同一条消息不会出现两个
+  删除按钮。`data-chat-node-key` 等 0.3.0 的兼容路径照旧。
+- 槽不存在（0.3.0 之前）、或槽的声明被 shadow 掉（`ctx.slots.inject` 的回调不
+  运行 / 被收回）时，DOM 注入的老路径原样生效。
+- 新增 6 条测试：surface 上渲染、两个按钮以 messageId 为目标、压缩掉的不渲染、
+  turnSeqs 门、槽存在时 DOM 让位、旧宿主保持原样。
+
+123 pass / 0 fail。
+
 **0.4.4** —— 长 session id 不再被拒（issue #12）。
 
 - **截断问题**：`SESSION_ID_RE` 把 session id 限制在 128 字符以内

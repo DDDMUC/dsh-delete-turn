@@ -317,6 +317,17 @@ window.__ModuleLoader__.load({
       '.dshdt-action:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
       '.dshdt-action:disabled{cursor:default;opacity:.4}',
       '.dshdt-action svg{width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px))}',
+      // 用户消息的操作入口住在宿主 0.3.0 的 `conversation.chat.user-actions`
+      // 槽里 —— 和宿主自己的复制按钮同一个操作栏。尺寸/圆角跟宿主的
+      // MessageIconActions 对齐（28px、--dsw-radius-sm），不再是 DOM 注入那种
+      // 28px 圆。
+      '.dshdt-user-actions{display:inline-flex;align-items:center;gap:2px}',
+      '.dshdt-user-action{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;display:inline-flex;align-items:center;justify-content:center;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
+      '.dshdt-user-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-state-error-primary,#d54941)}',
+      '.dshdt-user-action:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
+      '.dshdt-user-action:disabled{cursor:default;opacity:.4}',
+      '.dshdt-user-action svg{width:calc(15px + var(--dsh-content-font-delta,0px));height:calc(15px + var(--dsh-content-font-delta,0px))}',
+      '.dshdt-user-turn:hover:not(:disabled){color:var(--dsw-alias-button-primary-fill,#4d6bfe)}',
       '.dshdt-action-host{display:inline-flex;align-items:center;justify-content:center}',
       '.dshdt-row{position:relative}',
       '.dshdt-floating{position:absolute;top:2px;right:6px;z-index:2;opacity:0;transition:opacity .12s}',
@@ -452,6 +463,21 @@ window.__ModuleLoader__.load({
         fill: 'none',
         'aria-hidden': true,
         children: ICON_PATHS.map((d, index) =>
+          jsx('path', { d, stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, index),
+        ),
+      })
+    }
+
+    // The turn-delete glyph (same paths as the DOM-injected button's markup):
+    // a centre rail with two arrows pointing at it.
+    function TurnIcon() {
+      return jsx('svg', {
+        width: 16,
+        height: 16,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': true,
+        children: TURN_ICON_PATHS.map((d, index) =>
           jsx('path', { d, stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, index),
         ),
       })
@@ -1071,6 +1097,12 @@ window.__ModuleLoader__.load({
     let rowActions = new WeakMap()
     let thinkActions = new WeakMap()
 
+    // 宿主 0.3.0 起给「开启一轮的用户消息」提供了官方操作槽
+    // `conversation.chat.user-actions`。它存在时，用户消息的「删除这条消息 /
+    // 删除这一轮」由槽渲染（宿主自己的操作栏里），DOM 注入的主机只保留多选框。
+    // 由 `apply()` 里的 slots.inject 回调设置：槽的声明出现时 true，收回时 false。
+    let userActionsSlotActive = false
+
     /** The namespace every node this plugin creates carries in its class list. */
     const OWN_CLASS_PREFIX = 'dshdt-'
 
@@ -1663,7 +1695,19 @@ window.__ModuleLoader__.load({
         const turnTarget =
           deletable && turnTargetFor(node) !== null && view.turnSeqs.has(target.seq) ? liveTarget(turnTargetFor(node), view.edits) : null
         const pickTarget = target !== null ? target : deletable ? replyPick : null
-        if (deletable && pickTarget !== null) injectRowAction(row, node, target, turnTarget, view, controller, t, pickTarget)
+        // Host 0.3.0+ 的 `conversation.chat.user-actions` 槽已经渲染了用户消息的
+        // 两个删除入口（见 UserAction）。DOM 注入的 host 这时只留多选框：target
+        // 传 null 走 badgeOnly 那条路（CSS 隐藏 .dshdt-action/.dshdt-turn，复选框
+        // 照常工作）。宿主不画这个槽的情形（data.messageId 缺）仍然走老路径。
+        const slotOwnsUser =
+          userActionsSlotActive === true &&
+          node.kind === 'user' &&
+          node.data !== null &&
+          typeof node.data === 'object' &&
+          node.data.messageId !== undefined
+        const domTarget = slotOwnsUser ? null : target
+        const domTurnTarget = slotOwnsUser ? null : turnTarget
+        if (deletable && pickTarget !== null) injectRowAction(row, node, domTarget, domTurnTarget, view, controller, t, pickTarget)
         else {
           removeRowAction(row)
           debugSkip(key, row, hidden ? 'hidden' : target === null ? 'no-target' : !covered ? 'not-covered' : 'not-deletable')
@@ -1672,7 +1716,7 @@ window.__ModuleLoader__.load({
         // sit on the row rather than the host, and a pass that finds them
         // already set must not touch the attribute. (Measured as the LAST
         // remaining source of idle mutations: 130 rows x 1 write per pass.)
-        if (deletable && target !== null && turnTarget !== null) {
+        if (deletable && domTarget !== null && domTurnTarget !== null) {
           if (row.dataset.dshdtTurn !== '1') row.dataset.dshdtTurn = '1'
         } else if (row.dataset.dshdtTurn !== undefined) {
           delete row.dataset.dshdtTurn
@@ -2037,6 +2081,58 @@ window.__ModuleLoader__.load({
       })
     }
 
+    /**
+     * 用户消息的删除入口 —— 挂在宿主 0.3.0 起的 `conversation.chat.user-actions`
+     * 槽上（list，scope session，ownerProps `{ messageId }`）。
+     *
+     * 槽由宿主渲染在它自己的操作栏里（复制按钮后），所以这里不需要 DOM 注入去猜
+     * `[class*="_actions"]` / `.mtx-actions` 之类的落点 —— 别的插件 shadow 了
+     * user 行（dsh-plugin-message-edit 就是）也不会丢（issue #3）。
+     *
+     * 槽只给 messageId（= `event.data.id`）。服务端的 `resolveTargetSeq` 本来
+     * 就认 `{ mode, messageId }` 这种目标，`turnIndex` 会再算它属于哪一轮；所以
+     * 这里直接用 messageId 表达目标，不需要 seq。
+     *
+     * 门和 DOM 路径的 `rowDeletable` 一致：状态还没载入完先给；载入后只给「还在
+     * 表面上的」消息（`view.ids` 只收 surface 事件）。比快照还新的消息要等下一次
+     * /state —— DOM pass 看到 maxSeq > surfaceThrough 会自己 requestRefresh。
+     */
+    function UserAction({ messageId, useDeletion, controller, t }) {
+      const view = useDeletion((state) => state)
+      const ids = view.ids !== null && typeof view.ids === 'object' ? view.ids : undefined
+      const seq = ids !== undefined && typeof ids[messageId] === 'number' ? ids[messageId] : undefined
+      if (view.surfaceReady === true && seq === undefined) return null
+      const pending = view.pending === true
+      const messageLabel = t('action.tooltip.message')
+      const turnLabel = t('action.tooltip.turn')
+      const turnable = seq !== undefined && view.turnSeqs.has(seq)
+      return jsxs('span', {
+        className: 'dshdt-user-actions',
+        children: [
+          jsx('button', {
+            type: 'button',
+            className: 'dshdt-user-action dshdt-user-message',
+            'aria-label': messageLabel,
+            title: messageLabel,
+            disabled: pending,
+            onClick: () => controller.trigger({ mode: 'message', messageId }),
+            children: jsx(TrashIcon, {}),
+          }),
+          turnable
+            ? jsx('button', {
+                type: 'button',
+                className: 'dshdt-user-action dshdt-user-turn',
+                'aria-label': turnLabel,
+                title: turnLabel,
+                disabled: pending,
+                onClick: () => controller.trigger({ mode: 'turn', messageId }),
+                children: jsx(TurnIcon, {}),
+              })
+            : null,
+        ],
+      })
+    }
+
     // The multi-select bar. Fixed placement keeps it out of the slot's layout:
     // `conversation.input.overlay` is drawn over the composer, so an in-flow bar
     // would push the input area around (and re-measure it) on every toggle.
@@ -2325,6 +2421,32 @@ window.__ModuleLoader__.load({
           AssistantAction,
         ),
       )
+
+      // 宿主 0.3.0 起提供「用户消息操作槽」：`conversation.chat.user-actions`
+      // （list，scope session，ownerProps `{ messageId }`）。它渲染在宿主自己的
+      // 操作栏里（复制按钮后），用户消息的删除按钮因此不必再靠 DOM 注入去猜落点
+      // —— 这正是 issue #3（别的插件 shadow 了 user 行之后按钮跑偏）的根治。
+      //
+      // 槽不存在时（0.3.0 以前）`ctx.slots.inject` 的回调永远不执行，DOM 注入的
+      // 老落点原样保留，两个版本都成立。槽出现时置标志，让 applyDom 把用户行的
+      // DOM 按钮让出来（只留多选框），避免同一条消息出现两个删除按钮。
+      ctx.slots.inject('conversation.chat.user-actions', () => {
+        userActionsSlotActive = true
+        const dispose = ctx.slots.register(
+          {
+            name: 'conversation.chat.user-actions',
+            id: 'delete-turn',
+            order: 40,
+            locale: NS,
+            inject: (sessionId) => ({ hooks: { deletion: controllerFor(sessionId) }, controller: controllerFor(sessionId) }),
+          },
+          UserAction,
+        )
+        return () => {
+          userActionsSlotActive = false
+          dispose()
+        }
+      })
 
       // The always-visible door into multi-select, beside the Session utilities.
       ctx.slots.inject('conversation.session.header.utilities', () =>

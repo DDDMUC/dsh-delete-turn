@@ -487,7 +487,12 @@ function mount(options = {}) {
     },
     inject: (names, fn) => fn({}),
     slots: {
-      inject: (name, fn) => fn(),
+      // `withoutUserActions` 模拟 0.3.0 之前的宿主：没有
+      // conversation.chat.user-actions 这个槽，inject 的回调永远不跑。
+      inject: (name, fn) => {
+        if (options.withoutUserActions === true && name === 'conversation.chat.user-actions') return () => {}
+        return fn()
+      },
       register(slotSpec, Component) {
         components.set(slotSpec.name + '#' + slotSpec.id, { spec: slotSpec, Component })
         return () => {}
@@ -1968,4 +1973,111 @@ test('过程组外壳在有内容行的那一轮保持可见', async () => {
     env.deliver([])
     env.flushFrames()
     assert.equal(seat.dataset.dshdtHidden, undefined, 'the seat stays while its turn still has a content row')
+})
+
+// --- 0.3.0+：用户消息的删除入口走官方的 conversation.chat.user-actions 槽 -----
+
+/** 把槽组件渲染成树（测试里的 jsx 返回 { type, props } 普通对象）。 */
+function renderUserActionSlot(env, controller, messageId) {
+    const entry = env.components.get('conversation.chat.user-actions#delete-turn')
+    assert.ok(entry, 'the user-actions slot must register under its own id')
+    const dict = env.locales.get('dsh-delete-turn')
+    const t = (key) => (dict && dict.zh[key]) || key
+    return entry.Component({
+        messageId,
+        useDeletion: (selector) => selector(controller.getSnapshot()),
+        controller,
+        t,
+    })
+}
+
+const USER_ACTION_PAYLOAD = {
+    ...DEFAULT_PAYLOAD,
+    surface: [205],
+    turnSeqs: [205],
+    ids: { 'msg-205': 205 },
+    replyTurns: [],
+    edits: [],
+    markerTurns: [],
+    lastSeq: 205,
+}
+
+test('user-actions 槽：在表面上的用户消息渲染「删除消息」「删除这一轮」两个按钮', async () => {
+    const { env, render, controller } = mountOverlay({ payload: USER_ACTION_PAYLOAD })
+    const row = env.addRow({ key: 'k1', turn: 1 })
+    const snapshot = env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } })
+    render(snapshot)
+    await env.settle()
+
+    const tree = renderUserActionSlot(env, controller, 'msg-205')
+    assert.ok(tree, 'a message on the surface offers its actions')
+    const [messageButton, turnButton] = tree.props.children
+    assert.equal(messageButton.props['aria-label'], '删除这条消息')
+    assert.equal(turnButton.props['aria-label'], '删除这一轮')
+})
+
+test('user-actions 槽：两个按钮分别以 messageId 为目标（服务端按 messageId 解析）', async () => {
+    const { env, render, controller } = mountOverlay({ payload: USER_ACTION_PAYLOAD })
+    const row = env.addRow({ key: 'k1', turn: 1 })
+    const snapshot = env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } })
+    render(snapshot)
+    await env.settle()
+
+    const [messageButton, turnButton] = renderUserActionSlot(env, controller, 'msg-205').props.children
+    messageButton.props.onClick()
+    assert.deepEqual(controller.getSnapshot().dialog, { mode: 'message', messageId: 'msg-205' })
+    controller.close()
+    turnButton.props.onClick()
+    assert.deepEqual(controller.getSnapshot().dialog, { mode: 'turn', messageId: 'msg-205' })
+})
+
+test('user-actions 槽：消息不在表面上（压缩掉了）就不渲染', async () => {
+    // view.ids 只装 surface 事件；surfaceReady 之后查不到 messageId 说明它已经
+    // 不在模型上下文里 —— 与 DOM 路径的 rowDeletable 同一条判据。
+    const payload = { ...USER_ACTION_PAYLOAD, surface: [7], turnSeqs: [], ids: { 'msg-7': 7 } }
+    const { env, render, controller } = mountOverlay({ payload })
+    const row = env.addRow({ key: 'k1', turn: 1 })
+    render(env.snapshotFor([row], { k1: 7 }, { k1: { kind: 'user', data: { seq: 7, messageId: 'msg-7' } } }))
+    await env.settle()
+    assert.equal(renderUserActionSlot(env, controller, 'msg-205'), null)
+})
+
+test('user-actions 槽：turn 按钮只在 turnSeqs 里有这个 seq 时才渲染', async () => {
+    const payload = { ...USER_ACTION_PAYLOAD, turnSeqs: [] }
+    const { env, render, controller } = mountOverlay({ payload })
+    const row = env.addRow({ key: 'k1', turn: 1 })
+    render(env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } }))
+    await env.settle()
+    const children = renderUserActionSlot(env, controller, 'msg-205').props.children
+    assert.equal(children[0].props['aria-label'], '删除这条消息')
+    assert.equal(children[1] === null || children[1] === undefined, true, 'turn 不可删时不渲染第二个按钮')
+})
+
+test('user-actions 槽出现时，DOM 注入的用户行只剩多选框（不再有可见的 DOM 删除按钮）', async () => {
+    const { env, render, controller } = mountOverlay({ payload: USER_ACTION_PAYLOAD })
+    const row = env.addRow({ key: 'k1', turn: 1, actions: true })
+    render(env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } }))
+    await env.settle()
+    render(env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } }))
+    await env.settle()
+
+    const host = row.querySelector('.dshdt-action-host')
+    assert.ok(host, 'the multi-select checkbox still lives in the injected host')
+    assert.equal(host.dataset.dshdtBadgeOnly, '1', 'the DOM host is badge-only once the slot owns the row')
+    assert.equal(host.querySelector('.dshdt-check') !== null, true, 'the checkbox is still there')
+})
+
+test('user-actions 槽不存在（0.3.0 之前）时，DOM 注入的用户行按钮照旧', async () => {
+    const { env, render } = mountOverlay({ payload: USER_ACTION_PAYLOAD, withoutUserActions: true })
+    const row = env.addRow({ key: 'k1', turn: 1, actions: true })
+    const snap = env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } })
+    render(snap)
+    await env.settle()
+    render(snap)
+    await env.settle()
+
+    assert.equal(env.components.has('conversation.chat.user-actions#delete-turn'), false, 'old hosts have no such slot')
+    const host = row.querySelector('.dshdt-action-host')
+    assert.ok(host)
+    assert.notEqual(host.dataset.dshdtBadgeOnly, '1', 'old hosts keep the DOM-injected buttons')
 })
