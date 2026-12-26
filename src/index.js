@@ -36,6 +36,7 @@ import {
   deletableReplyTurns,
   foldSurface,
   hiddenEntriesOfFold,
+  indexSnapshot,
   isBusy,
   openTurn,
   planBatch,
@@ -255,14 +256,12 @@ async function resolveSession(ctx, sessionId) {
   return undefined
 }
 
-function eventsFromLive(session) {
-  if (session && typeof session.snapshotEvents === 'function') {
-    try {
-      const events = session.snapshotEvents()
-      if (Array.isArray(events)) return events
-    } catch {
-      // fall through to the query service
-    }
+async function eventsFromLive(session) {
+  try {
+    const events = typeof session?.readEvents === 'function' ? await session.readEvents() : session?.snapshotEvents?.()
+    if (Array.isArray(events)) return events
+  } catch {
+    // fall through to the query service
   }
   return undefined
 }
@@ -274,11 +273,11 @@ function eventsFromLive(session) {
 // `snapshotSessionEvent`). For a 20 MB log that is seconds of CPU on the host
 // thread, and `/state` runs on every poll - that is what filled the host
 // (connections and RSS climbing for minutes) on a long session. A session the host has open
-// already carries its events in memory; `snapshotEvents()` hands back that
+// already carries its events in memory; `readEvents()` hands back that
 // array without decoding anything, so live comes first and the expensive
 // query path is only for cold sessions.
 async function readEvents(ctx, sessionId) {
-  const live = eventsFromLive(findLiveSession(ctx, sessionId))
+  const live = await eventsFromLive(findLiveSession(ctx, sessionId))
   if (live !== undefined && live.length > 0) return live
   const query = ctx.get('sessionQuery')
   if (query && typeof query.readSession === 'function') {
@@ -289,16 +288,15 @@ async function readEvents(ctx, sessionId) {
       // fall through to the live snapshot
     }
   }
-  return eventsFromLive(findLiveSession(ctx, sessionId)) ?? null
+  return (await eventsFromLive(findLiveSession(ctx, sessionId))) ?? null
 }
 
 // --- state payload cache -----------------------------------------------------
 //
 // The expensive part of `/state` is not `readEvents` alone: `foldSurface`,
 // the deletion ledger, `turnableSeqs` and `idSeqMap` all walk every event.
-// A poll that lands on an unchanged log would redo all of it. The signature is
-// `events.length + ':' + lastSeq` - the log is append-only, so only those two
-// numbers can change - and the cache is consulted BEFORE any computation.
+// A poll that lands on an unchanged log would redo all of it. Check snapshot
+// identity (and length for legacy hosts that append in place) before indexing.
 const STATE_CACHE_LIMIT = 8
 const stateCache = new Map()
 // One in-flight computation per session: a paused tab, several panel rows and
@@ -312,7 +310,7 @@ const stateInflight = new Map()
  * fingerprint like `length:lastSeq` collides: a reset or a sibling session can
  * reach the same length and last seq while holding entirely different events,
  * and the poll would then be answered from someone else's payload. Identity
- * cannot collide — after any `append`, `snapshotEvents()` hands back a fresh
+ * cannot collide — after any `append`, `readEvents()` hands back a fresh
  * array and the entry is recomputed; an unchanged log hands back the same
  * object, which is exactly the poll we want to make free.
  *
@@ -322,11 +320,11 @@ const stateInflight = new Map()
  */
 function cachedState(sessionId, events) {
   const hit = stateCache.get(sessionId)
-  return hit !== undefined && hit.eventsRef === events ? hit.value : undefined
+  return hit?.eventsRef === events && hit.length === events.length ? hit.value : undefined
 }
 
 function storeState(sessionId, events, value) {
-  stateCache.set(sessionId, { eventsRef: events, value })
+  stateCache.set(sessionId, { eventsRef: events, length: events.length, value })
   if (stateCache.size > STATE_CACHE_LIMIT) stateCache.delete(stateCache.keys().next().value)
 }
 
@@ -346,42 +344,34 @@ function singleFlight(sessionId, compute) {
   return pending
 }
 
-function surfaceOf(ctx, sessionId, events) {
-  const live = findLiveSession(ctx, sessionId)
-  const nodes = live && live.surface && Array.isArray(live.surface.nodes) ? live.surface.nodes : undefined
-  return nodes ?? foldSurface(events).nodes
+function surfaceOf(ctx, sessionId, events, folded) {
+  const nodes = findLiveSession(ctx, sessionId)?.surface?.nodes
+  return Array.isArray(nodes) ? nodes : (folded ?? foldSurface(events)).nodes
 }
 
-// The append is committed in memory the moment `session.append` returns; the
-// persistence writer buffers asynchronously. Await the official durability
-// checkpoint so a reload or a DSH restart still sees the deletion. A failed
-// flush is not fatal — the event is already committed — but the request waits
-// for the checkpoint when one exists.
+// The append is committed in memory. Only the session checkpoint can attest
+// to this session: a service-wide flush may have no matching write handle.
+const FLUSH_DEADLINE_MS = 5_000
 async function flushSession(ctx, session) {
-  const errors = []
-  const sessions = ctx.get('sessions')
-  if (sessions && typeof sessions.flush === 'function') {
-    try {
-      await Promise.race([sessions.flush(session), new Promise((resolve) => setTimeout(resolve, 5000))])
-      return { flushed: true }
-    } catch (error) {
-      errors.push(String((error && error.message) || error))
-    }
-  } else {
-    errors.push('sessions.flush unavailable')
+  const failed = (flushStatus, flushError) => ({ flushed: false, flushStatus, flushError })
+  const timeout = Symbol('timeout')
+  let timer
+  try {
+    const sessions = ctx.get('sessions')
+    if (typeof sessions?.flush !== 'function') return failed('unavailable', 'sessions.flush unavailable')
+    const result = await Promise.race([
+      sessions.flush(session),
+      new Promise((resolve) => { timer = setTimeout(resolve, FLUSH_DEADLINE_MS, timeout) }),
+    ])
+    if (result === timeout) return failed('timeout', 'sessions.flush timed out')
+    if (result === false) return failed('rejected', 'sessions.flush returned false')
+    if (result !== true) return failed('unconfirmed', 'sessions.flush did not confirm persistence')
+    return { flushed: true, flushStatus: 'ok' }
+  } catch (error) {
+    return failed('error', `sessions.flush failed: ${String(error?.message ?? error)}`)
+  } finally {
+    clearTimeout(timer)
   }
-  const persistence = ctx.get('sessionPersistence')
-  if (persistence && typeof persistence.flush === 'function') {
-    try {
-      await Promise.race([persistence.flush(), new Promise((resolve) => setTimeout(resolve, 5000))])
-      return { flushed: true }
-    } catch (error) {
-      errors.push(String((error && error.message) || error))
-    }
-  } else {
-    errors.push('sessionPersistence.flush unavailable')
-  }
-  return { flushed: false, flushError: errors.join(' | ') }
 }
 
 // --- operations --------------------------------------------------------------
@@ -411,11 +401,10 @@ function markerTurnsOf(events) {
  * 让「官方的有我们也有」成立。
  *
  * @param {object[]} events - 事件。
- * @param {number[]} surface - 当前表面 seq。
+ * @param {Map<number, number>} live - 当前表面 seq → 下标。
  * @returns {Record<string, number>} id → seq。
  */
-function idSeqMap(events, surface) {
-  const live = new Set(surface)
+function idSeqMap(events, live) {
   const out = {}
   for (const event of events) {
     if (!live.has(event.seq)) continue
@@ -457,25 +446,26 @@ async function computeState(ctx, sessionId) {
   const folded = foldSurface(events)
   // The live surface is what a delete will actually be validated against, so
   // expose exactly that when the session is open.
-  const surfaceNodes = surfaceOf(ctx, sessionId, events)
+  const surfaceNodes = surfaceOf(ctx, sessionId, events, folded)
+  const index = indexSnapshot(events, surfaceNodes)
   const payload = {
-    hidden: hiddenEntriesOfFold(folded, events),
+    hidden: hiddenEntriesOfFold(folded, events, index.bySeq),
     // The current surface lets the browser half tell a row that still has
     // context content from one whose content a compaction already removed;
     // `replyTurns` narrows that to turns with an actually deletable reply.
     surface: surfaceNodes,
-    replyTurns: deletableReplyTurns(events, surfaceNodes),
+    replyTurns: deletableReplyTurns(events, surfaceNodes, index),
     // Rows that may offer the turn-delete action. The list is produced by the
     // SAME planner check the route uses (see turnableSeqs), so a row never
     // advertises a turn delete the host would refuse.
-    turnSeqs: turnableSeqs(events, surfaceNodes),
+    turnSeqs: turnableSeqs(events, surfaceNodes, index),
     // 行 key 里的消息 id → seq：snapshot 缺节点时客户端靠它兜底。
-    ids: idSeqMap(events, surfaceNodes),
+    ids: idSeqMap(events, index.nodeIndex),
     // In-place rewrites by other producers (dsh-edit-turn): the transcript row
     // stays anchored to the original seq while the context holds the
     // replacement, so the browser half needs the chain to keep the row's
     // action and to address the live node.
-    edits: contentEditPairs(folded, events),
+    edits: contentEditPairs(folded, events, index.bySeq),
     // Bookkeeping turns a deletion opened (they must not show as empty
     // process rows in the transcript).
     markerTurns: markerTurnsOf(events),
@@ -534,19 +524,6 @@ async function stopActiveTurn(ctx, sessionId, events) {
 }
 
 /**
- * 一段被 replace 遮蔽的节点，在宿主固定启发式下的价格之和。
- *
- * 投影只认标量 `shadowedTokenCount`，所以这里把每个被遮蔽节点分别折成消息再取价，
- * 加起来就是这段区间的价格。取不到估算器（或节点折不出消息）时返回 0 —— 那等价于
- * 「不扣价」，与没有计量事件时的旧行为一致，不会把账算错成负数。
- *
- * @param ctx - 插件 ctx（`ctx.tokenMeter` 由宿主注入）。
- * @param session - 已解析的会话（提供 `deriveEventMessage` / `eventAt`）。
- * @param events - 当前日志（按 seq 取事件）。
- * @param shadowed - 被替换的 seq 列表。
- * @returns 这段区间的启发式 token 价格；估不出时为 0。
- */
-/**
  * 把若干 (type, data, intent?) 作为**一批**提交。
  *
  * 宿主 `Session.append` 在第一个参数是数组时走 `#appendEvents`：先把整批事件送上
@@ -595,11 +572,11 @@ function supportsBatchAppend(session) {
   }
 }
 
-function shadowPriceOf(ctx, session, events, shadowed) {
+// 从规划快照的事件索引读取被遮蔽消息；缺少估算器或无法派生时不扣价。
+function shadowPriceOf(ctx, session, bySeq, shadowed) {
   const meter = ctx.get('tokenMeter')
   if (!meter || typeof meter.estimateMessage !== 'function') return 0
   if (!Array.isArray(shadowed) || shadowed.length === 0) return 0
-  const bySeq = new Map(events.map((event) => [event.seq, event]))
   let total = 0
   for (const seq of shadowed) {
     if (!Number.isSafeInteger(seq)) continue
@@ -629,29 +606,34 @@ async function deleteTarget(ctx, sessionId, body) {
   if (!session || typeof session.append !== 'function') {
     throw new HttpError(409, 'session-not-active', 'the session is not open in DSH')
   }
+  let expectedSeq = session.seq
   let events = await readEvents(ctx, sessionId)
   if (!events) throw new HttpError(404, 'session-not-found', 'no session log for this id')
+  if (session.seq !== expectedSeq) throw new HttpError(409, 'stale', 'the session changed, retry')
   if (isBusy(events)) {
     // A running turn is stopped first (the dialog says so), then the delete
     // proceeds against the post-stop log.
     await stopActiveTurn(ctx, sessionId, events)
+    expectedSeq = session.seq
     events = await readEvents(ctx, sessionId)
     if (!events) throw new HttpError(404, 'session-not-found', 'no session log for this id')
+    if (session.seq !== expectedSeq) throw new HttpError(409, 'stale', 'the session changed, retry')
     if (isBusy(events)) throw new HttpError(409, 'busy', 'the session is still working')
   }
 
   const surfaceNodes = surfaceOf(ctx, sessionId, events)
+  const index = indexSnapshot(events, surfaceNodes)
   let plans
   try {
     plans = batch
-      ? planBatch(events, surfaceNodes, body.targets)
+      ? planBatch(events, surfaceNodes, body.targets, index)
       : [
           planRange(events, surfaceNodes, {
             mode,
             seq: typeof body.seq === 'number' ? body.seq : undefined,
             messageId: typeof body.messageId === 'string' ? body.messageId : undefined,
             turn: typeof body.turn === 'number' ? body.turn : undefined,
-          }),
+          }, index),
         ]
   } catch (error) {
     if (error instanceof PlanError) {
@@ -670,12 +652,12 @@ async function deleteTarget(ctx, sessionId, body) {
     throw new HttpError(409, 'range-not-clean', `the window would also remove ${foreignCount} unrelated node(s)`, { foreign: foreignCount })
   }
 
-  // The live surface is the append authority; a node that vanished between the
-  // read and this check means another writer landed first. Every window is
-  // checked before the first append, so a batch can never land half of itself.
+  // Recheck the entire ordered window against the live surface, not just
+  // membership in the snapshot used to plan it. Preflight ALL windows first.
+  const liveNodes = session.surface?.nodes ?? surfaceNodes
   for (const plan of plans) {
     for (const seq of plan.shadowed) {
-      if (!surfaceNodes.includes(seq)) throw new HttpError(409, 'stale', 'the session changed, retry')
+      if (liveNodes[index.nodeIndex.get(seq)] !== seq) throw new HttpError(409, 'stale', 'the session changed, retry')
     }
   }
 
@@ -734,7 +716,7 @@ async function deleteTarget(ctx, sessionId, body) {
     // 价格用宿主自己的估算器算，不自己编：`session.deriveEventMessage(event)` 把事件
     // 折成消息，`ctx.tokenMeter.estimateMessage(message)` 是它的公开启发式价格。
     // 拿不到这两样时写 0 —— 投影会按「扣 0」折叠，与改之前的行为一致，不倒退。
-    const shadowedTokenCount = shadowPriceOf(ctx, session, events, plan.shadowed)
+    const shadowedTokenCount = shadowPriceOf(ctx, session, index.bySeq, plan.shadowed)
     if (typeof session.append !== 'function') throw new HttpError(409, 'session-not-active', 'the session is not open in DSH')
     let landed
     try {

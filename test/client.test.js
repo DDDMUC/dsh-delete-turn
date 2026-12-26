@@ -2053,18 +2053,50 @@ test('user-actions 槽：turn 按钮只在 turnSeqs 里有这个 seq 时才渲�
     assert.equal(children[1] === null || children[1] === undefined, true, 'turn 不可删时不渲染第二个按钮')
 })
 
-test('user-actions 槽出现时，DOM 注入的用户行只剩多选框（不再有可见的 DOM 删除按钮）', async () => {
+test('only an actual user-actions mount suppresses this row’s DOM actions; removal restores them', async () => {
     const { env, render, controller } = mountOverlay({ payload: USER_ACTION_PAYLOAD })
     const row = env.addRow({ key: 'k1', turn: 1, actions: true })
-    render(env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } }))
+    const snap = env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } })
+    render(snap)
     await env.settle()
-    render(env.snapshotFor([row], { k1: 205 }, { k1: { kind: 'user', data: { seq: 205, messageId: 'msg-205' } } }))
-    await env.settle()
+    render(snap)
 
     const host = row.querySelector('.dshdt-action-host')
-    assert.ok(host, 'the multi-select checkbox still lives in the injected host')
+    assert.ok(host, 'the DOM host must exist even with the slot registered')
+    assert.notEqual(host.dataset.dshdtBadgeOnly, '1', 'registration alone does not render a button')
+    const message = host.querySelector('.dshdt-action')
+    const turn = host.querySelector('.dshdt-turn')
+    click(message)
+    assert.deepEqual(controller.getSnapshot().dialog, { mode: 'message', seq: 205, label: 'message' })
+    controller.close()
+
+    // The React commit only adds the slot subtree, with the same chat snapshot.
+    const tree = renderUserActionSlot(env, controller, 'msg-205')
+    const slot = env.document.createElement(tree.type)
+    slot.className = tree.props.className
+    for (const action of tree.props.children) {
+      const button = env.document.createElement(action.type)
+      button.className = action.props.className
+      slot.appendChild(button)
+    }
+    host.parentElement.appendChild(slot)
+    env.deliver([childListRecord([slot])])
+    env.flushFrames()
+    assert.equal(row.querySelector('.dshdt-action-host'), host, 'the multi-select host stays in the row')
     assert.equal(host.dataset.dshdtBadgeOnly, '1', 'the DOM host is badge-only once the slot owns the row')
     assert.equal(host.querySelector('.dshdt-check') !== null, true, 'the checkbox is still there')
+    assert.equal(message.onclick, null)
+    assert.equal(turn.onclick, null)
+    assert.equal(row.dataset.dshdtTurn, undefined)
+
+    slot.remove()
+    env.deliver([childListRecord([], [slot])])
+    env.flushFrames()
+    assert.equal(host.dataset.dshdtBadgeOnly, undefined)
+    assert.equal(row.dataset.dshdtTurn, '1')
+    assert.equal(row.querySelectorAll('.dshdt-action-host').length, 1)
+    click(turn)
+    assert.deepEqual(controller.getSnapshot().dialog, { mode: 'turn', seq: 205, label: 'turn' })
 })
 
 test('user-actions 槽不存在（0.3.0 之前）时，DOM 注入的用户行按钮照旧', async () => {

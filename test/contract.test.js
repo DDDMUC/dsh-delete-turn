@@ -202,6 +202,25 @@ function routeHarness(session) {
   }
 }
 
+test('an edited multi-step turn in a batch survives strict restore with just the selected rows gone', async () => {
+  const { session, header } = conversation()
+  const before = [...session.surface.nodes]
+  let target = before[5]
+  for (const revision of ['C edited', 'C edited again']) {
+    target = session.append('user/message', {
+      id: randomUUID(), role: 'user', content: [text(revision)], source: { kind: 'user', editedBy: 'dsh-edit-turn' },
+    }, { surfaceOp: { op: 'replace', startSeq: target, endSeq: target }, sourceEventSeqs: [target] }).seq
+  }
+  const result = await routeHarness(session)({ sessionId: header.id, targets: [
+    { mode: 'turn', seq: target }, { mode: 'step', seq: before[6] }, { mode: 'turn', turn: 4 },
+  ] })
+  assert.equal(result.status, 200, JSON.stringify(result.payload))
+  assert.deepEqual(result.payload.hidden.map(({ seq }) => seq), [target, ...before.slice(6)])
+  const restored = Session.create(header.id, coldRead(header, session.snapshotEvents()).events, header)
+  assert.deepEqual(restored.surface.nodes, session.surface.nodes)
+  assert.deepEqual(visibleShape(restored, new Set([session.surface.nodes.at(-1)])), ['user:A', 'assistant:A1', 'user:B', 'user:B context', 'assistant:B1'])
+})
+
 test('a whole-turn delete is one range replace and passes the real validator', async () => {
   const { session, header } = conversation()
   const before = [...session.surface.nodes]

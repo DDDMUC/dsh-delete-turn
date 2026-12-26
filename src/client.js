@@ -367,7 +367,7 @@ window.__ModuleLoader__.load({
       '.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-action,.dshdt-action-host[data-dshdt-badge-only="1"] .dshdt-turn{display:none!important}',
       '.dshdt-action-host[data-dshdt-badge-only="1"]{pointer-events:none}',
       '.dshdt-action-host[data-dshdt-badge-only="1"]>.dshdt-check{pointer-events:auto}',
-      '.dshdt-select-on .dshdt-action,.dshdt-select-on .dshdt-turn{display:none!important}',
+      '.dshdt-select-on .dshdt-action,.dshdt-select-on .dshdt-turn,.dshdt-select-on .dshdt-user-action{display:none!important}',
       // The header entry sits among the Session utilities: the same 32px pill
       // the official utilities use, icon-only to stay compact.
       '.dshdt-header-select{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:32px;height:32px;padding:0 8px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.24));border-radius:18px;background:transparent;color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsw-font-family,inherit);font-size:13px;line-height:20px;cursor:pointer;transition:background-color .12s,color .12s,border-color .12s}',
@@ -767,7 +767,7 @@ window.__ModuleLoader__.load({
       // silent failure would have nowhere to surface, a failed attempt opens the
       // dialog carrying its error so the user can retry or cancel.
       async trigger(target) {
-        if (target === null || target === undefined || this.view.pending) return
+        if (target === null || target === undefined || this.view.pending || this.view.selecting) return
         if (getPrefs().ask) {
           this.open(target)
           return
@@ -1097,12 +1097,6 @@ window.__ModuleLoader__.load({
     let rowActions = new WeakMap()
     let thinkActions = new WeakMap()
 
-    // 宿主 0.3.0 起给「开启一轮的用户消息」提供了官方操作槽
-    // `conversation.chat.user-actions`。它存在时，用户消息的「删除这条消息 /
-    // 删除这一轮」由槽渲染（宿主自己的操作栏里），DOM 注入的主机只保留多选框。
-    // 由 `apply()` 里的 slots.inject 回调设置：槽的声明出现时 true，收回时 false。
-    let userActionsSlotActive = false
-
     /** The namespace every node this plugin creates carries in its class list. */
     const OWN_CLASS_PREFIX = 'dshdt-'
 
@@ -1118,6 +1112,9 @@ window.__ModuleLoader__.load({
     function isOwnNode(node) {
       if (node === null || typeof node !== 'object' || node.nodeType !== 1) return false
       if (typeof node.getAttribute === 'function' && node.getAttribute('data-chat-flow-key') !== null) return false
+      // React mounts/unmounts UserAction independently of applyDom. Its presence
+      // changes which controls the row needs, even with an unchanged snapshot.
+      if (node.classList?.contains('dshdt-user-actions') || node.classList?.contains('dshdt-user-message')) return false
       const className = typeof node.className === 'string' ? node.className : ''
       return className.split(/\s+/).some((token) => token.startsWith(OWN_CLASS_PREFIX))
     }
@@ -1385,14 +1382,14 @@ window.__ModuleLoader__.load({
       // The second action is wired only where a turn target exists (and stays
       // hidden by the row attribute otherwise), so a row can never offer an
       // operation the host would refuse for the wrong reason.
-      if (!badgeOnly && turn !== null && turn !== undefined) {
-        const turnLabel = t('action.tooltip.turn')
+      if (turn !== null && turn !== undefined) {
+        const turnLabel = badgeOnly ? '' : t('action.tooltip.turn')
         if (turn.getAttribute('aria-label') !== turnLabel) {
           turn.setAttribute('aria-label', turnLabel)
           turn.setAttribute('title', turnLabel)
         }
         turn.onclick =
-          turnTarget === null || turnTarget === undefined
+          badgeOnly || turnTarget === null || turnTarget === undefined
             ? null
             : (event) => {
                 event.preventDefault()
@@ -1695,16 +1692,12 @@ window.__ModuleLoader__.load({
         const turnTarget =
           deletable && turnTargetFor(node) !== null && view.turnSeqs.has(target.seq) ? liveTarget(turnTargetFor(node), view.edits) : null
         const pickTarget = target !== null ? target : deletable ? replyPick : null
-        // Host 0.3.0+ 的 `conversation.chat.user-actions` 槽已经渲染了用户消息的
-        // 两个删除入口（见 UserAction）。DOM 注入的 host 这时只留多选框：target
-        // 传 null 走 badgeOnly 那条路（CSS 隐藏 .dshdt-action/.dshdt-turn，复选框
-        // 照常工作）。宿主不画这个槽的情形（data.messageId 缺）仍然走老路径。
+        // The native user renderer owns user-actions. A shadow renderer (e.g.
+        // Markdown) can draw the same message without that slot. Keep just the
+        // checkbox only when our React action actually mounted in THIS row.
         const slotOwnsUser =
-          userActionsSlotActive === true &&
           node.kind === 'user' &&
-          node.data !== null &&
-          typeof node.data === 'object' &&
-          node.data.messageId !== undefined
+          row.querySelector('button.dshdt-user-message')?.closest('[data-chat-flow-key]') === row
         const domTarget = slotOwnsUser ? null : target
         const domTurnTarget = slotOwnsUser ? null : turnTarget
         if (deletable && pickTarget !== null) injectRowAction(row, node, domTarget, domTurnTarget, view, controller, t, pickTarget)
@@ -2085,9 +2078,8 @@ window.__ModuleLoader__.load({
      * 用户消息的删除入口 —— 挂在宿主 0.3.0 起的 `conversation.chat.user-actions`
      * 槽上（list，scope session，ownerProps `{ messageId }`）。
      *
-     * 槽由宿主渲染在它自己的操作栏里（复制按钮后），所以这里不需要 DOM 注入去猜
-     * `[class*="_actions"]` / `.mtx-actions` 之类的落点 —— 别的插件 shadow 了
-     * user 行（dsh-plugin-message-edit 就是）也不会丢（issue #3）。
+     * 槽由宿主渲染在它自己的操作栏里（复制按钮后）。其他插件替换 user 行时
+     * 未必渲染此槽；没有这个入口的行由 applyDom 补齐。
      *
      * 槽只给 messageId（= `event.data.id`）。服务端的 `resolveTargetSeq` 本来
      * 就认 `{ mode, messageId }` 这种目标，`turnIndex` 会再算它属于哪一轮；所以
@@ -2099,6 +2091,7 @@ window.__ModuleLoader__.load({
      */
     function UserAction({ messageId, useDeletion, controller, t }) {
       const view = useDeletion((state) => state)
+      if (view.selecting) return null
       const ids = view.ids !== null && typeof view.ids === 'object' ? view.ids : undefined
       const seq = ids !== undefined && typeof ids[messageId] === 'number' ? ids[messageId] : undefined
       if (view.surfaceReady === true && seq === undefined) return null
@@ -2422,17 +2415,9 @@ window.__ModuleLoader__.load({
         ),
       )
 
-      // 宿主 0.3.0 起提供「用户消息操作槽」：`conversation.chat.user-actions`
-      // （list，scope session，ownerProps `{ messageId }`）。它渲染在宿主自己的
-      // 操作栏里（复制按钮后），用户消息的删除按钮因此不必再靠 DOM 注入去猜落点
-      // —— 这正是 issue #3（别的插件 shadow 了 user 行之后按钮跑偏）的根治。
-      //
-      // 槽不存在时（0.3.0 以前）`ctx.slots.inject` 的回调永远不执行，DOM 注入的
-      // 老落点原样保留，两个版本都成立。槽出现时置标志，让 applyDom 把用户行的
-      // DOM 按钮让出来（只留多选框），避免同一条消息出现两个删除按钮。
-      ctx.slots.inject('conversation.chat.user-actions', () => {
-        userActionsSlotActive = true
-        const dispose = ctx.slots.register(
+      // Without the native slot, inject stays dormant and the DOM path remains active.
+      ctx.slots.inject('conversation.chat.user-actions', () =>
+        ctx.slots.register(
           {
             name: 'conversation.chat.user-actions',
             id: 'delete-turn',
@@ -2441,12 +2426,8 @@ window.__ModuleLoader__.load({
             inject: (sessionId) => ({ hooks: { deletion: controllerFor(sessionId) }, controller: controllerFor(sessionId) }),
           },
           UserAction,
-        )
-        return () => {
-          userActionsSlotActive = false
-          dispose()
-        }
-      })
+        ),
+      )
 
       // The always-visible door into multi-select, beside the Session utilities.
       ctx.slots.inject('conversation.session.header.utilities', () =>

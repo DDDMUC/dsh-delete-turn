@@ -61,7 +61,7 @@ function harness(events, options = {}) {
     inject() {},
     get(name) {
       if (name === 'webServer') return webServer
-      if (name === 'sessions') return { get: () => session, flush: async () => true }
+      if (name === 'sessions') return { get: () => session, flush: 'flush' in options ? options.flush : async () => true }
       if (name === 'sessionQuery') return { readSession: async () => ({ events }) }
       return undefined
     },
@@ -118,6 +118,31 @@ test('the carrier shape follows the adapter serving this session', () => {
   assert.equal(silentCarrierFor(ctx, events), true, 'a DeepSeek-adapter session gets the empty carrier')
   assert.equal(silentCarrierFor(ctx, [{ type: 'model/selection', seq: 1, data: { provider: 'pi-ai' } }]), false, 'an unproven session keeps the zero-width carrier')
 })
+
+for (const [status, flush] of [
+  ['ok', async () => true],
+  ['rejected', async () => false],
+  ['error', () => { throw new Error('checkpoint failed') }],
+  ['timeout', () => new Promise(() => {})],
+  ['unavailable', undefined],
+]) {
+  test(`the delete route reports ${status} independently from the append`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { ctx, calls } = harness(buildEvents(), { flush })
+    apply(ctx)
+    const res = fakeRes()
+    const task = calls.routes.get('/dsh-delete-turn/delete').handler(fakeReq({ sessionId: SESSION_ID, mode: 'turn', seq: 3 }), res)
+    await new Promise(setImmediate)
+    t.mock.timers.tick(5000)
+    await task
+    const body = JSON.parse(res.body)
+    assert.equal(res.statusCode, 200)
+    assert.equal(calls.carriers.length, 1)
+    assert.equal(body.flushed, status === 'ok')
+    assert.equal(body.flushStatus, status)
+    assert.equal(Boolean(body.flushError), status !== 'ok')
+  })
+}
 
 test('the delete route appends a single turn-less carrier', async () => {
   const events = buildEvents()
@@ -553,6 +578,46 @@ test('the state route advertises the rows the turn route accepts', async () => {
 
 // --- the forced confirmation for a window with foreign content ---------------
 
+test('state and delete follow two edits, reject stale addresses, and leave neighbouring turns alone', async () => {
+  const h = turnHarness(turnEvents())
+  apply(h.ctx)
+  const state = async () => {
+    const res = fakeRes()
+    await h.calls.routes.get('/dsh-delete-turn/state').handler(fakeGet(`/dsh-delete-turn/state?sessionId=${SESSION_ID}`), res)
+    assert.equal(res.statusCode, 200)
+    return JSON.parse(res.body)
+  }
+  assert.deepEqual((await state()).turnSeqs, [8, 15, 21])
+  for (const [target, expected] of [[8, 25], [25, 26]]) {
+    h.session.append('user/message', {
+      id: `revision-${expected}`, role: 'user', content: [{ type: 'text', text: 'revision' }], source: { kind: 'user', editedBy: 'dsh-edit-turn' },
+    }, { surfaceOp: { op: 'replace', startSeq: target, endSeq: target }, sourceEventSeqs: [target] })
+    const payload = await state()
+    assert.deepEqual(payload.turnSeqs, [expected, 15, 21])
+    assert.deepEqual(payload.edits.at(-1), [target, expected])
+    assert.equal(payload.ids[`revision-${expected}`], expected)
+    assert.equal((await postDelete(h, { sessionId: SESSION_ID, mode: 'turn', seq: target })).payload.code, 'already-deleted')
+  }
+  const deleted = await postDelete(h, { sessionId: SESSION_ID, mode: 'turn', seq: 26 })
+  assert.equal(deleted.status, 200)
+  assert.deepEqual(deleted.payload.hidden.map((item) => item.seq), [26, 9, 10])
+  assert.deepEqual(h.session.surface.nodes, [2, 3, 27, 15, 16, 21, 22])
+  assert.deepEqual((await state()).turnSeqs, [15, 21])
+})
+
+test('an append during a live read makes the snapshot stale before the first write', async () => {
+  const h = turnHarness(turnEvents())
+  h.session.readEvents = async () => {
+    const snapshot = h.log.slice()
+    h.log.push({ seq: h.log.length, type: 'turn/start', data: { turn: 5 } })
+    return snapshot
+  }
+  const result = await postDelete(h, { sessionId: SESSION_ID, targets: [{ mode: 'turn', seq: 8 }, { mode: 'turn', seq: 21 }] })
+  assert.equal(result.status, 409)
+  assert.equal(result.payload.code, 'stale')
+  assert.equal(h.calls.appends.length, 0)
+})
+
 // Turn B's injected context row is replaced by a foreign node (readable content
 // from another producer), which lands inside turn B's window.
 function mixedTurnEvents() {
@@ -574,6 +639,21 @@ test('a window that would swallow foreign content asks for force first', async (
   assert.equal(asked.status, 409)
   assert.equal(asked.payload.code, 'range-not-clean')
   assert.equal(asked.payload.details.foreign, 1, 'the route reports how many unrelated nodes it would remove')
+})
+
+test('fusing adjacent targets never implies consent to a foreign row', async () => {
+  const targets = [{ mode: 'turn', seq: 8 }, { mode: 'turn', seq: 15 }]
+  const h = turnHarness(mixedTurnEvents())
+  const asked = await postDelete(h, { sessionId: SESSION_ID, targets })
+  assert.equal(asked.status, 409)
+  assert.equal(asked.payload.code, 'range-not-clean')
+  assert.equal(asked.payload.details.foreign, 1)
+  assert.equal(h.calls.appends.length, 0)
+  for (const body of [{ targets, force: true }, { targets: [...targets, { mode: 'message', seq: 25 }] }]) {
+    const done = await postDelete(turnHarness(mixedTurnEvents()), { sessionId: SESSION_ID, ...body })
+    assert.equal(done.status, 200)
+    assert.deepEqual(done.payload.hidden.map((item) => item.seq), [8, 25, 10, 15, 16])
+  }
 })
 
 test('the same window goes through once the client forces it', async () => {

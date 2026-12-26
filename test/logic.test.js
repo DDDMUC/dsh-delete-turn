@@ -12,6 +12,7 @@ import {
   planBatch,
   planRange,
   sourceOwnsPlugin,
+  turnIndex,
   turnableSeqs,
 } from '../src/logic.js'
 
@@ -421,6 +422,72 @@ function fourTurnLog() {
     event(29, 'turn/end', { turn: 4 }),
   ]
 }
+
+test('fork markers, sparse seqs, repeated edits and compaction preserve exact turn and reply lists', () => {
+  const parent = fourTurnLog()
+  const revised = (seq, original, kind = 'user') => ({
+    ...userMessage(seq, `edited-${seq}`, { kind, editedBy: 'dsh-edit-turn' }),
+    surfaceOp: { op: 'replace', startSeq: original, endSeq: original }, sourceEventSeqs: [original],
+  })
+  const branch = [
+    { type: 'header' }, ...parent, revised(51, 17, 'plugin:dsh-edit-turn'),
+    event(70, 'session/end-seed', { inherited: true }), revised(80, 51),
+    event(81, 'compaction/start', {}),
+    { ...userMessage(82, 'summary', { kind: 'compact-checkpoint' }), surfaceOp: { op: 'replace', startSeq: 4, endSeq: 12 } },
+    event(83, 'compaction/end', {}),
+  ]
+  const nodes = foldSurface(branch).nodes
+  assert.equal(turnIndex(branch).get(51), 3)
+  assert.equal(turnIndex(branch).get(80), 3)
+  assert.deepEqual(turnableSeqs(branch, nodes), [80, 26])
+  assert.deepEqual(deletableReplyTurns(branch, nodes), [3, 4])
+  assert.deepEqual(planRange(branch, nodes, { mode: 'reply', turn: 3 }).shadowed, [18, 20])
+  assert.deepEqual(planRange(branch, nodes, { mode: 'turn', messageId: 'edited-80' }).shadowed, [80, 18, 20])
+  assert.deepEqual(planRange(branch, nodes, { mode: 'step', seq: 20 }).shadowed, [18, 20])
+  for (const seq of [4, 10, 17, 51]) assert.throws(() => planRange(branch, nodes, { mode: 'turn', seq }), { code: 'already-deleted' })
+  assert.deepEqual(turnableSeqs(parent, foldSurface(parent).nodes), [4, 10, 17, 26])
+})
+
+test('non-edits over a single prompt do not inherit it or offer a turn entry', () => {
+  for (const [kind, text] of [
+    ['plugin:dsh-rerun-turn', '\u200b'], ['plugin:dsh-delete-turn', ''],
+    ['plugin:dsh-edit-turn', '\u200b'], ['compact-checkpoint', 'summary'], ['plugin:foreign', 'readable'],
+  ]) {
+    const other = userMessage(30, 'other', { kind })
+    other.data.content = [{ type: 'text', text }]
+    other.surfaceOp = { op: 'replace', startSeq: 10, endSeq: 10 }
+    const events = [...fourTurnLog(), other]
+    const nodes = foldSurface(events).nodes
+    assert.equal(turnIndex(events).get(30), undefined, kind)
+    assert.deepEqual(turnableSeqs(events, nodes), [4, 17, 26], kind)
+    assert.throws(() => planRange(events, nodes, { mode: 'turn', seq: 30 }), { code: 'not-deletable' })
+  }
+})
+
+test('advertising and planning a batch visit the log a bounded number of times', () => {
+  const events = [systemMessage(0, 'head', 1, 1)]
+  const expected = []
+  for (let turn = 1; turn <= 100; turn++) {
+    events.push(event(events.length, 'turn/start', { turn }))
+    expected.push(events.length)
+    events.push(userMessage(events.length, `u-${turn}`))
+    events.push(assistantMessage(events.length, `a-${turn}`, turn, 1))
+    events.push(event(events.length, 'turn/end', { turn }))
+  }
+  const surface = foldSurface(events).nodes
+  let reads = 0
+  const watched = new Proxy(events, { get(target, key) {
+    if (typeof key === 'string' && /^\d+$/.test(key)) reads++
+    return target[key]
+  } })
+  assert.deepEqual(turnableSeqs(watched, surface), expected)
+  assert.ok(reads < events.length * 5, `advertising visited ${reads} events`)
+  reads = 0
+  const batch = planBatch(watched, surface, expected.map((_, i) => ({ mode: 'turn', turn: i + 1 })))
+  assert.equal(batch.length, 1)
+  assert.deepEqual(batch[0].shadowed, surface.slice(1))
+  assert.ok(reads < events.length * 5, `batch visited ${reads} events`)
+})
 
 test('a turn plan replaces every live surface node of the addressed turn', () => {
   const log = fourTurnLog()
