@@ -19,7 +19,7 @@ import test from 'node:test'
 import { loadDshModule } from '../tools/dsh-modules.mjs'
 import { apply } from '../src/index.js'
 
-const { Session, SessionId, SESSION_FORMAT_VERSION } = await loadDshModule('@deepseek-ai/dsh-session')
+const { Session, SessionId, SESSION_FORMAT_VERSION } = await import('../tools/session-compat.mjs')
 // `foldSurfaceProjection` is not on the package's public exports map, so it is
 // reached through the package itself: resolve its `package.json` (that IS exported),
 // then join the internal path. Hard-coding `../node_modules/...` would break on

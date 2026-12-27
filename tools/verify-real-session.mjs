@@ -32,7 +32,7 @@ if (logPath === undefined) {
   process.exit(2)
 }
 
-const { Session, SessionId, SESSION_FORMAT_VERSION } = await loadDshModule('@deepseek-ai/dsh-session')
+const { Session, SessionId, SESSION_FORMAT_VERSION } = await import('./session-compat.mjs')
 const { sessionFormatCatalog } = await loadDshModule('@deepseek-ai/dsh-session-format-catalog')
 
 let failures = 0
